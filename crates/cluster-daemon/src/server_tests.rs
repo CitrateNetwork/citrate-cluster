@@ -165,6 +165,9 @@ fn an_over_long_handshake_line_is_rejected_not_grown_unbounded() {
 
 // The pre-auth read is time-bounded: a connection that never sends a handshake is closed by the
 // server (EOF to the client) shortly after AUTH_TIMEOUT, rather than holding an fd forever.
+// Unix only: the client-side receive timeout this test relies on is unsupported on Windows
+// named pipes ("named pipes do not support I/O timeouts").
+#[cfg(unix)]
 #[test]
 fn a_silent_pre_auth_connection_is_reaped_after_the_auth_timeout() {
     let sock = short_sock("reap");
@@ -193,6 +196,9 @@ fn a_silent_pre_auth_connection_is_reaped_after_the_auth_timeout() {
 
 // After authentication each request line is still capped: an over-long request with no newline
 // gets an explicit "request too large" reply instead of the server buffering it while it waits.
+// Unix only: the client-side receive timeout this test relies on is unsupported on Windows
+// named pipes ("named pipes do not support I/O timeouts").
+#[cfg(unix)]
 #[test]
 fn an_over_long_request_after_auth_is_refused_not_buffered() {
     let sock = short_sock("bigreq");
