@@ -1,0 +1,34 @@
+# created: 2026-11-29 | branch: fix/v60-ci-dalek-0620 | author: Larry Klosowski | status: active
+# citrate-cluster: accepted advisories, with reasons and an expiry.
+#
+# `cargo audit` (the ci.yml audit job) reads this file and stops reporting an advisory
+# listed here, so every entry is dated and guarded.
+# A new entry needs: the advisory id, why it is not reachable or not fixable, the
+# blocker, a tracking issue and an EXPIRES date. Do not renew by reflex.
+
+[advisories]
+ignore = [
+    # ── crypto-bigint < 0.7.6 (time-boxed) — EXPIRES 2027-01-31 (added 2026-11-29) ──
+    # RUSTSEC-2026-0387: timing variability in crypto-bigint 0.5.5. Reached only through
+    # elliptic-curve 0.13 <- k256 0.13 <- cluster-daemon. EXPOSURE IS REAL: besides
+    # recovering EIP-191 signers (public inputs), group_key::bind signs the group-key binding
+    # with the device secret (a local side-channel observer). There is no fix on this line:
+    # it is the elliptic-curve 0.14 move (k256 0.14), federation-wide, tracked in
+    # citrate-core#607; same window as citrate-core, citrate-chain and citrate-homestead.
+    # Guard (ci.yml audit job): citrate-core's scripts/check-crypto-bigint-users.py at a
+    # pinned commit, which fails on another crypto-bigint < 0.7.6 user, a stale ignore, or
+    # after the expiry.
+    "RUSTSEC-2026-0387",
+    # ── curve25519-dalek < 5.1.0 (time-boxed) — EXPIRES 2027-02-28 (added 2026-11-29) ──
+    # RUSTSEC-2026-0620: scalar multiplication bug in the AVX-512 IFMA backend, fixed in
+    # 5.1.0. libp2p 0.57 (libp2p-identity 0.3 / ed25519-dalek 3, libp2p-noise 0.47 /
+    # x25519-dalek 3) puts curve25519-dalek 5.1.0 in every native build. One 4.1.3 row stays
+    # in Cargo.lock only: snow 0.10's default resolver, which libp2p-noise 0.47 enables for
+    # cfg(target_arch = "wasm32") only; this repo builds no wasm32 target, so
+    # `cargo tree -i curve25519-dalek@4.1.3 --target x86_64-unknown-linux-gnu --all-features`
+    # is empty. cargo audit reads the lock, so it is accepted until snow's default resolver
+    # moves to the 5.x line. Guards (ci.yml): scripts/check-dalek-avx512.py (build files)
+    # and scripts/probe-dalek-backend.py (builds 4.1.3 and fails if the backend is in the
+    # rlib). Tracked as #23.
+    "RUSTSEC-2026-0620",
+]
