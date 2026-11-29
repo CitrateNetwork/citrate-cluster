@@ -77,8 +77,8 @@ jobs:
       # stale row, or after EXPIRES 2027-02-28. Tracking: #23.
       - name: RUSTSEC-2026-0620 guard (build files)
         run: |
-          python3 scripts/check-dalek-avx512.py --self-test
-          python3 scripts/check-dalek-avx512.py
+          python3 -W error scripts/check-dalek-avx512.py --self-test
+          python3 -W error scripts/check-dalek-avx512.py
       # RUSTSEC-2026-0387 (crypto-bigint 0.5.5 via k256 0.13; see .cargo/audit.toml). citrate-core owns
       # the check (consumed, not copied; as in citrate-homestead): it fails on a crypto-bigint
       # < 0.7.6 user other than elliptic-curve 0.13, a stale ignore, or after 2027-01-31.
