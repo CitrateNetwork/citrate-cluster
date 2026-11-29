@@ -36,10 +36,13 @@ fails CI when the reason for that ignore stops being true:
 Verified 2026-11-29 against the curve25519-dalek 4.1.3 source (crates.io
 registry copy, checksum 97fb8b7c...) and by building it on stable (the same evidence as citrate-core#1045):
 
-- Cargo.lock holds one curve25519-dalek, 4.1.3, through libp2p:
-  ed25519-dalek 2.2.0 (libp2p-identity 0.2.14), x25519-dalek 2.0.1 and snow
-  0.9.6 (libp2p-noise 0.46.1). The backend is chosen per build of the crate,
-  not per user, so the users are not part of the check.
+- With libp2p 0.57 every native build compiles curve25519-dalek 5.1.0
+  (libp2p-identity 0.3 / ed25519-dalek 3, libp2p-noise 0.47 / x25519-dalek
+  3). Cargo.lock still holds a 4.1.3 row: snow 0.10's default resolver,
+  which libp2p-noise 0.47 enables for cfg(target_arch = "wasm32") only, and
+  this repo builds no wasm32 target (`cargo tree -i curve25519-dalek@4.1.3
+  --target x86_64-unknown-linux-gnu --all-features` is empty). The backend
+  is chosen per build of the crate, not per user.
 - In 4.1.3 every AVX-512 code path is behind cfg(nightly): the
   backend::vector::ifma module, and each spec_avx512ifma_avx512vl dispatch
   in src/backend/mod.rs and src/backend/vector/scalar_mul/*.rs. build.rs
@@ -51,11 +54,9 @@ registry copy, checksum 97fb8b7c...) and by building it on stable (the same evid
   flags with RUSTC_BOOTSTRAP=1 build, with the AVX-512 code compiled in.
   So a stable toolchain is not enough on its own: the guard also refuses
   RUSTC_BOOTSTRAP and a forced nightly cfg.
-- No compatible upgrade: libp2p 0.57 moves libp2p-identity to
-  ed25519-dalek 3 and libp2p-noise to x25519-dalek 3, but libp2p-noise 0.47
-  still uses snow 0.10, which requires curve25519-dalek ^4.1.3. The 4.1.3
-  entry leaves the lock only once snow moves to curve25519-dalek 5
-  (tracking issue: see .cargo/audit.toml, #23).
+- No upgrade removes the row: snow 0.10.0 (latest) still depends on
+  curve25519-dalek ^4.1.3. It leaves the lock when snow's default resolver
+  moves to the 5.x line (tracking issue: see .cargo/audit.toml, #23).
 
 Deliberate obfuscation (a name split across string concatenation, a value
 built in shell variables) is out of scope for this text check. The second
@@ -75,7 +76,7 @@ from pathlib import Path
 
 ADVISORY = "RUSTSEC-2026-0620"
 EXPIRES = date(2027, 2, 28)
-FIXED = (5, 1, 0)
+FIXED = (5, 1, 0, 1)  # 5.1.0 itself; 5.1.0-rc.N is below it
 ALLOWED_LINE = 4
 
 SELF = "scripts/check-dalek-avx512.py"
@@ -84,13 +85,17 @@ PROBE = "scripts/probe-dalek-backend.py"  # forces the backend on in its self-te
 SEP = r"""[\s"',\[\]\\=-]*"""
 REFUSED = [
     ("RUSTC_BOOTSTRAP", re.compile(r"RUSTC_BOOTSTRAP")),
+    ("cfg(nightly) from a build script", re.compile(r"rustc-cfg" + SEP + r"nightly\b")),
+    ("a rustc override (RUSTC, a rustc wrapper, [build] rustc)", re.compile(
+        r"(?:^|[^\w])(?:RUSTC|RUSTC_WRAPPER|RUSTC_WORKSPACE_WRAPPER|CARGO_BUILD_RUSTC|CARGO_BUILD_RUSTC_WRAPPER"
+        r"|CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER)\s*[:=]|^\s*rustc(?:-wrapper|-workspace-wrapper)?\s*=", re.MULTILINE)),
     ("--cfg nightly", re.compile(r"--cfg" + SEP + r"nightly\b")),
     ("curve25519_dalek_backend = simd/avx512", re.compile(
         r"curve25519_dalek_backend" + SEP + r"(?:simd|avx512|unstable_avx512)\b")),
     ("an AVX-512 target feature", re.compile(r"avx512(?:ifma|vl)", re.IGNORECASE)),
     ("target-cpu=native", re.compile(r"target-cpu" + SEP + r"native\b")),
     ("a nightly or beta toolchain", re.compile(
-        r"""\+(?:nightly|beta)\b|rust-toolchain@(?:nightly|beta)|toolchain:\s*["']?(?:nightly|beta)"""
+        r"""\+(?:[0-9.]+-)?(?:nightly|beta)\b|rust-toolchain@(?:nightly|beta)|toolchain:\s*["']?(?:nightly|beta)"""
         r"""|RUSTUP_TOOLCHAIN\s*[:=]\s*["']?(?:nightly|beta)|channel\s*=\s*["'](?:nightly|beta)"""
         # Options may come first (`--profile minimal`); a trailing comment never counts.
         r"""|rustup\s+(?:default|override\s+set|run|toolchain\s+install|install)\b[^\n#]*?["']?\b(?:nightly|beta)\b""")),
@@ -105,7 +110,10 @@ MUST_SEE = ('Cargo.lock', '.github/workflows/ci.yml')
 
 
 def vtuple(v: str) -> tuple[int, ...]:
-    return tuple(int(p) for p in v.split("-")[0].split("+")[0].split(".")[:3])
+    """(major, minor, patch, release): a pre-release (5.1.0-rc.1) sorts before its release."""
+    core = v.split("+")[0]
+    nums = tuple(int(p) for p in core.split("-")[0].split(".")[:3])
+    return nums + ((0,) if "-" in core else (1,))
 
 
 def check_lock(lock: dict, today: date) -> list[str]:
@@ -118,7 +126,7 @@ def check_lock(lock: dict, today: date) -> list[str]:
         errors.append(f"the {ADVISORY} ignore expired on {EXPIRES}: decide again")
     if not old:
         errors.append(
-            f"no curve25519-dalek below {'.'.join(map(str, FIXED))} in Cargo.lock: "
+            f"no curve25519-dalek below 5.1.0 in Cargo.lock: "
             f"the {ADVISORY} ignore is stale, remove it and this check"
         )
         return errors
@@ -126,7 +134,7 @@ def check_lock(lock: dict, today: date) -> list[str]:
         if vtuple(v)[0] != ALLOWED_LINE:
             errors.append(
                 f"curve25519-dalek {v}: only the {ALLOWED_LINE}.x line is covered by the {ADVISORY} "
-                f"ignore; move it to {'.'.join(map(str, FIXED))} or later"
+                f"ignore; move it to 5.1.0 or later"
             )
     return errors
 
@@ -173,6 +181,10 @@ def check_text(path: str, text: str) -> list[str]:
     for what, rx in REFUSED:
         if what not in seen and rx.search(flat):
             errors.append(f"{path}: {what} (across lines or escapes) can compile the curve25519-dalek 4.x AVX-512 backend ({ADVISORY})")
+    if Path(path).name == "build.rs" and re.search(r"(?<![\w])nightly(?![\w])", text):
+        # A build script can emit any cfg from a formatted string; none here has a reason to
+        # name nightly, so the bare word is refused in build scripts.
+        errors.append(f"{path}: a build script names nightly (it could emit cfg(nightly)) ({ADVISORY})")
     for n, line in enumerate(text.splitlines(), 1):
         if path.startswith(".github/"):
             m = WORKFLOW_TOOLCHAIN.match(line)
@@ -249,6 +261,9 @@ def self_test() -> None:
         ("stale: only 5.1.0",
          _lock(("curve25519-dalek", "5.1.0", []), ("ed25519-dalek", "3.0.0", ["curve25519-dalek"])), ok_day, 1),
         ("stale: none at all", _lock(("serde", "1.0.0", [])), ok_day, 1),
+        ("5.1.0-rc.1 is below the fix", _lock(*base, ("curve25519-dalek", "5.1.0-rc.1", [])), ok_day, 1),
+        ("only 5.1.0-rc.1 is not stale but not covered",
+         _lock(("curve25519-dalek", "5.1.0-rc.1", []), ("ed25519-dalek", "3.0.0", ["curve25519-dalek"])), ok_day, 1),
     ]
     wf = ".github/workflows/x.yml"
     text_cases = [
@@ -305,6 +320,16 @@ def self_test() -> None:
         ("rustup default pinned with a comment", "scripts/b.sh", "rustup default 1.99.1 # not nightly\n", 0),
         ("expression after literal flags", wf, '      RUSTFLAGS: "-D warnings ${{ vars.EXTRA }}"\n', 1),
         ("encoded flags from an expression", wf, "      CARGO_ENCODED_RUSTFLAGS: ${{ env.X }}\n", 1),
+        # Signals shared with citrate-comms#73.
+        ("RUSTC override", wf, "      RUSTC: /opt/rustc-nightly/bin/rustc\n", 1),
+        ("rustc wrapper", "scripts/b.sh", "export RUSTC_WRAPPER=/usr/local/bin/w\n", 1),
+        ("cargo build rustc", ".github/actions/a/action.yml", "    env:\n      CARGO_BUILD_RUSTC: x\n", 1),
+        ("[build] rustc in config", ".cargo/config.toml", '[build]\nrustc = "/opt/x/rustc"\n', 1),
+        ("[build] rustc-wrapper in config", ".cargo/config.toml", '[build]\nrustc-wrapper = "sccache"\n', 1),
+        ("cargo +1.N.M-nightly", "scripts/b.sh", "cargo +1.99.0-nightly build\n", 1),
+        ("build.rs emits cfg nightly", "crate/build.rs", 'fn main() { println!("cargo:rustc-cfg=nightly"); }\n', 2),
+        ("build.rs names nightly", "crate/build.rs", 'fn main() { let c = "night"; println!("cargo:rustc-cfg={}ly", c); let _ = "nightly"; }\n', 1),
+        ("build.rs without it", "crate/build.rs", 'fn main() { println!("cargo:rerun-if-changed=build.rs"); }\n', 0),
     ]
     scan_cases = [
         (".github/workflows/ci.yml", True), ("scripts/build-component.sh", True),

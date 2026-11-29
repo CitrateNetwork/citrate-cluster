@@ -17,7 +17,7 @@ thiserror = "2"
 # CL-S1 libp2p transport (cluster-daemon ONLY — cluster-core stays pure, no libp2p/tokio).
 # Pinned to the same versions the proven citrate-compute-pool transport uses (CL-4) so the
 # TCP + Noise + yamux + gossipsub pattern ports cleanly.
-libp2p = { version = "0.56", features = [
+libp2p = { version = "0.57", features = [
     "tokio",
     "tcp",
     "noise",

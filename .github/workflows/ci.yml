@@ -30,19 +30,6 @@ jobs:
           components: rustfmt, clippy
       - name: rustfmt
         run: cargo fmt --all --check
-      # RUSTSEC-2026-0620 (curve25519-dalek 4.1.3 via libp2p, AVX-512 IFMA backend):
-      # accepted in .cargo/audit.toml, EXPIRES 2027-02-28, tracked as #23. The guard
-      # fails on a 5.0.x row, an unpinned or nightly toolchain, or a build setting that
-      # compiles that backend; the probe builds 4.1.3 with this job's toolchain, config
-      # and environment and fails if the backend is in the rlib.
-      - name: RUSTSEC-2026-0620 guard (build files)
-        run: |
-          python3 scripts/check-dalek-avx512.py --self-test
-          python3 scripts/check-dalek-avx512.py
-      - name: RUSTSEC-2026-0620 probe (built rlib)
-        run: |
-          python3 scripts/probe-dalek-backend.py --self-test
-          python3 scripts/probe-dalek-backend.py
       - name: clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: test
@@ -76,3 +63,79 @@ jobs:
         run: cargo clippy -p cluster-daemon --all-targets --locked -- -D warnings
       - name: test
         run: cargo test -p cluster-daemon --locked
+
+  # Dependency advisories. Accepted ids live in .cargo/audit.toml (one list, each dated and
+  # guarded); `cargo audit` reads that file, so anything new or unaccepted fails this job.
+  audit:
+    name: cargo audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # RUSTSEC-2026-0620 (curve25519-dalek 4.1.3, lockfile only: snow 0.10's default resolver,
+      # which libp2p-noise 0.47 enables for wasm32 only). The guard fails on a 5.0.x row, an
+      # unpinned or nightly toolchain, a build setting that compiles the AVX-512 backend, a
+      # stale row, or after EXPIRES 2027-02-28. Tracking: #23.
+      - name: RUSTSEC-2026-0620 guard (build files)
+        run: |
+          python3 scripts/check-dalek-avx512.py --self-test
+          python3 scripts/check-dalek-avx512.py
+      # RUSTSEC-2026-0387 (crypto-bigint 0.5.5 via k256 0.13; see .cargo/audit.toml). citrate-core owns
+      # the check (consumed, not copied; as in citrate-homestead): it fails on a crypto-bigint
+      # < 0.7.6 user other than elliptic-curve 0.13, a stale ignore, or after 2027-01-31.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: CitrateNetwork/citrate-core
+          ref: a0ffbf82f564247b9cbb267073e293c656f3f6ca
+          path: .citrate-core-tools
+          sparse-checkout: scripts/check-crypto-bigint-users.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: RUSTSEC-2026-0387 guard (crypto-bigint < 0.7.6 only via elliptic-curve 0.13)
+        run: python3 .citrate-core-tools/scripts/check-crypto-bigint-users.py --lock Cargo.lock
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@9983c65e42da123ff25d1f78505eb6de315aa172 # v2
+        with:
+          tool: cargo-audit
+      - name: cargo audit (accepted = .cargo/audit.toml)
+        run: cargo audit
+
+  # RUSTSEC-2026-0620 second layer. With libp2p 0.57 the 4.1.3 row is in no x86_64 build graph
+  # (only snow's wasm32 resolver uses it), and cargo cannot build a package its x86_64 graph does
+  # not activate, so the probe cannot build it. This job proves that absence on every x86_64
+  # target this repo builds, with a wasm32 control that must still see the row (so an empty
+  # answer means absent, not blind). If 4.1.3 ever enters an x86_64 graph, the job runs the
+  # probe, which builds it and fails if its rlib holds IFMA code. The local replay skips this
+  # job off Linux (LOCAL_CI_PLATFORMS).
+  dalek-0620-probe:
+    name: RUSTSEC-2026-0620 probe (build graph, built rlib)
+    runs-on: ubuntu-latest
+    env:
+      LOCAL_CI_PLATFORMS: linux
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # The same Rust 1.96.0 as the rust job (see the note there).
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: "1.96.0"
+      - name: probe
+        shell: bash
+        run: |
+          set -euo pipefail
+          graph() { cargo tree --locked -i curve25519-dalek@4.1.3 -e normal,build --all-features --target "$1" 2>&1; }
+          graph wasm32-unknown-unknown | grep -q '^curve25519-dalek v4\.1\.3' \
+            || { echo "control failed: the wasm32 graph does not show curve25519-dalek 4.1.3 (blind)"; exit 1; }
+          present=0
+          for t in x86_64-unknown-linux-gnu x86_64-pc-windows-msvc x86_64-apple-darwin; do
+            out=$(graph "$t")
+            if grep -q '^curve25519-dalek v4' <<<"$out"; then
+              echo "curve25519-dalek 4.1.3 is in the $t build graph"; present=1
+            elif grep -q 'nothing to print' <<<"$out"; then
+              echo "curve25519-dalek 4.1.3 is not in the $t build graph"
+            else
+              echo "cannot read the $t build graph:"; echo "$out"; exit 1
+            fi
+          done
+          if [ "$present" = 1 ]; then
+            python3 scripts/probe-dalek-backend.py --self-test
+            python3 scripts/probe-dalek-backend.py
+          fi
