@@ -30,6 +30,19 @@ jobs:
           components: rustfmt, clippy
       - name: rustfmt
         run: cargo fmt --all --check
+      # RUSTSEC-2026-0620 (curve25519-dalek 4.1.3 via libp2p, AVX-512 IFMA backend):
+      # accepted in .cargo/audit.toml, EXPIRES 2027-02-28, tracked as #23. The guard
+      # fails on a 5.0.x row, an unpinned or nightly toolchain, or a build setting that
+      # compiles that backend; the probe builds 4.1.3 with this job's toolchain, config
+      # and environment and fails if the backend is in the rlib.
+      - name: RUSTSEC-2026-0620 guard (build files)
+        run: |
+          python3 scripts/check-dalek-avx512.py --self-test
+          python3 scripts/check-dalek-avx512.py
+      - name: RUSTSEC-2026-0620 probe (built rlib)
+        run: |
+          python3 scripts/probe-dalek-backend.py --self-test
+          python3 scripts/probe-dalek-backend.py
       - name: clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: test
