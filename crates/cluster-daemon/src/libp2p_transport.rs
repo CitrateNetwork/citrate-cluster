@@ -719,6 +719,20 @@ impl NodeConfig {
         })
     }
 
+    /// L7-WP07 test seam: a node config built from values instead of the environment (tests only;
+    /// the daemon always reads [`NodeConfig::from_env`]). No bootstrap, no mDNS, no relays.
+    #[cfg(test)]
+    pub(crate) fn for_tests(secret: [u8; 32], listen: Multiaddr) -> Self {
+        NodeConfig {
+            secret: Zeroizing::new(secret),
+            listen,
+            pinned_group: None,
+            bootstrap: Vec::new(),
+            mdns: false,
+            relays: Vec::new(),
+        }
+    }
+
     /// `(address, peer id)` of this node's identity.
     pub fn identity(&self) -> Result<(String, String), TransportError> {
         Libp2pTransport::identity_from_secret(*self.secret)
