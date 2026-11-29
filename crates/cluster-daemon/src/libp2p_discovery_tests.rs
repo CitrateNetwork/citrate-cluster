@@ -223,6 +223,53 @@ fn seeded_addresses_must_name_another_peer() {
     );
 }
 
+/// L7-WP07: `addrs` reports every live listener (loopback and all), each ending in our PeerId once,
+/// deduplicated and capped; a circuit listener already ending in a peer id is not doubled.
+#[test]
+fn listen_addresses_are_unfiltered_suffixed_deduped_and_capped() {
+    let me = peer_of(0x63);
+    let ls = |v: &[&str]| -> Vec<Multiaddr> { v.iter().map(|s| s.parse().expect("ma")).collect() };
+    let out = listen_addrs_from(
+        &ls(&[
+            "/ip4/127.0.0.1/tcp/4211",
+            "/ip4/100.64.0.9/tcp/53001",
+            "/ip4/100.64.0.9/tcp/53001",
+            &format!("/ip4/100.64.0.9/tcp/53001/p2p/{me}"),
+        ]),
+        &me,
+    );
+    let text: Vec<String> = out.iter().map(Multiaddr::to_string).collect();
+    assert_eq!(
+        text,
+        vec![
+            format!("/ip4/127.0.0.1/tcp/4211/p2p/{me}"),
+            format!("/ip4/100.64.0.9/tcp/53001/p2p/{me}"),
+        ]
+    );
+    let many: Vec<Multiaddr> = (1..=200u16)
+        .map(|i| {
+            format!("/ip4/10.0.{}.{}/tcp/1", i / 250, i % 250)
+                .parse()
+                .expect("ma")
+        })
+        .collect();
+    assert_eq!(listen_addrs_from(&many, &me).len(), MAX_LISTEN_ADDRS);
+}
+
+/// L7-WP07: the `addPeers` shape rule: the LAST component must be `/p2p/<id>`; all or nothing.
+#[test]
+fn add_peers_shape_rule_needs_a_trailing_peer_id() {
+    let p = peer_of(0x64);
+    let ok = format!("/ip4/100.64.0.2/tcp/4211/p2p/{p}");
+    assert_eq!(require_p2p_suffix(std::slice::from_ref(&ok)), Ok(()));
+    assert!(require_p2p_suffix(&[]).is_err());
+    assert!(require_p2p_suffix(&vec![ok.clone(); cluster_core::seed::MAX_SEED_ADDRS + 1]).is_err());
+    assert!(require_p2p_suffix(&["/ip4/100.64.0.2/tcp/4211".into()]).is_err());
+    assert!(require_p2p_suffix(&[format!("/ip4/100.64.0.2/tcp/4211/p2p/{p}/tcp/1")]).is_err());
+    assert!(require_p2p_suffix(&["100.64.0.2:4211".into()]).is_err());
+    assert!(require_p2p_suffix(&[ok, "/dns4/b.tailnet.ts.net/tcp/4211".into()]).is_err());
+}
+
 /// One device in two groups: two swarms, one PeerId, one shared runtime. A peer of group A reaches
 /// the device only through A's swarm: dialing B's swarm fails the Noise handshake (the prologue is
 /// the group id), so it is never counted in B even though it is authorized there by address.

@@ -61,6 +61,12 @@ pub enum Request {
     /// HUP-S8.4: dial the peers a group seed names (a seed another member shared). The seed must be
     /// for `group`. Locations only: admission is still decided at identify.
     AddSeed { group: String, seed: String },
+    /// L7-WP07: dial these addresses for `group` (citrate-core builds them from tailnet peers it
+    /// matched to the member's linked machines). Each must end in `/p2p/<peer id>`; all or nothing.
+    /// Locations only: admission is still decided at identify. Answered with [`Response::Seeded`].
+    AddPeers { group: String, addrs: Vec<String> },
+    /// L7-WP07: the addresses this group's swarm actually listens on (incl. an ephemeral fallback).
+    Addrs { group: String },
 }
 
 /// One peer in a status/peers response.
@@ -138,6 +144,11 @@ pub enum Response {
     Seeded {
         dialing: usize,
     },
+    /// L7-WP07: the answer to [`Request::Addrs`]: every bound listen address, each ending in this
+    /// node's peer id for the group. Empty while the listener is still coming up.
+    Addrs {
+        addrs: Vec<String>,
+    },
     Error {
         message: String,
     },
@@ -206,6 +217,14 @@ pub fn handle_request<T: MeshTransport>(daemon: &mut ClusterDaemon<T>, req: Requ
         },
         Request::AddSeed { group, seed } => match daemon.add_seed(&group, &seed) {
             Ok(dialing) => Response::Seeded { dialing },
+            Err(e) => Response::Error { message: e },
+        },
+        Request::AddPeers { group, addrs } => match daemon.add_peers(&group, &addrs) {
+            Ok(dialing) => Response::Seeded { dialing },
+            Err(e) => Response::Error { message: e },
+        },
+        Request::Addrs { group } => match daemon.addrs(&group) {
+            Ok(addrs) => Response::Addrs { addrs },
             Err(e) => Response::Error { message: e },
         },
     }

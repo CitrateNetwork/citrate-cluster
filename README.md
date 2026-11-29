@@ -94,7 +94,10 @@ printf '{"op":"join","group":"my-group"}\n{"op":"status","group":"my-group"}\n' 
 # -> {"type":"status","online":0,"sharedFiles":[]}
 ```
 
-IPC requests: `setRoster`, `join`, `leave`, `status`, `peers`, `shareFile`, `poll`.
+IPC requests: `setRoster`, `devices`, `join`, `leave`, `status`, `peers`, `shareFile`, `poll`,
+`sharedFiles`, `seed`, `addSeed`, `addPeers`, `addrs`. `addPeers` dials addresses the client
+already matched to the member's linked machines (each must end in `/p2p/<peer id>`; admission is
+still decided at identify); `addrs` reports the ports the group's swarm actually bound.
 
 ## Connect it locally  ← the differentiator
 

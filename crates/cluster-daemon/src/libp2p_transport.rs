@@ -596,6 +596,66 @@ impl MeshTransport for Libp2pTransport {
             .map(|v| v.iter().map(Multiaddr::to_string).collect())
             .map_err(|e| e.to_string())
     }
+
+    fn listen_addrs(&self) -> Result<Vec<String>, String> {
+        self.listeners()
+            .map(|v| {
+                listen_addrs_from(&v, &self.local_peer)
+                    .iter()
+                    .map(Multiaddr::to_string)
+                    .collect()
+            })
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// L7-WP07: the most addresses one `Addrs` answer carries (a host with many interfaces).
+pub const MAX_LISTEN_ADDRS: usize = 32;
+
+/// L7-WP07: the swarm's live listen addresses, each ending in `/p2p/<local>`, deduplicated, in the
+/// swarm's order, at most [`MAX_LISTEN_ADDRS`]. Unlike [`seed_addrs_from`] nothing is filtered: the
+/// local client asks which ports were really bound (incl. an ephemeral fallback) and filters itself.
+pub(crate) fn listen_addrs_from(listeners: &[Multiaddr], local: &PeerId) -> Vec<Multiaddr> {
+    let mut out: Vec<Multiaddr> = Vec::new();
+    for a in listeners {
+        let mut with_id = a.clone();
+        if !matches!(with_id.iter().last(), Some(Protocol::P2p(_))) {
+            with_id.push(Protocol::P2p(*local));
+        }
+        if !out.contains(&with_id) {
+            out.push(with_id);
+        }
+        if out.len() == MAX_LISTEN_ADDRS {
+            break;
+        }
+    }
+    out
+}
+
+/// L7-WP07: the `AddPeers` shape rule, checked before any transport is asked: between 1 and
+/// `MAX_SEED_ADDRS` addresses, each a multiaddr whose LAST component is `/p2p/<peer id>` (an id
+/// anywhere else does not say whom the address reaches). All or nothing, short secret-free reasons.
+pub fn require_p2p_suffix(addrs: &[String]) -> Result<(), String> {
+    if addrs.is_empty() || addrs.len() > cluster_core::seed::MAX_SEED_ADDRS {
+        return Err(format!(
+            "between 1 and {} peer addresses, got {}",
+            cluster_core::seed::MAX_SEED_ADDRS,
+            addrs.len()
+        ));
+    }
+    for (i, a) in addrs.iter().enumerate() {
+        let ma: Multiaddr = a
+            .trim()
+            .parse()
+            .map_err(|_| format!("peer address {} is not a multiaddr", i + 1))?;
+        if !matches!(ma.iter().last(), Some(Protocol::P2p(_))) {
+            return Err(format!(
+                "peer address {} does not end in /p2p/<peer id>",
+                i + 1
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// HUP-S8.4: parse seeded peer addresses. Each must be a multiaddr naming a `/p2p/` peer that is not
@@ -717,6 +777,20 @@ impl NodeConfig {
             mdns,
             relays,
         })
+    }
+
+    /// L7-WP07 test seam: a node config built from values instead of the environment (tests only;
+    /// the daemon always reads [`NodeConfig::from_env`]). No bootstrap, no mDNS, no relays.
+    #[cfg(test)]
+    pub(crate) fn for_tests(secret: [u8; 32], listen: Multiaddr) -> Self {
+        NodeConfig {
+            secret: Zeroizing::new(secret),
+            listen,
+            pinned_group: None,
+            bootstrap: Vec::new(),
+            mdns: false,
+            relays: Vec::new(),
+        }
     }
 
     /// `(address, peer id)` of this node's identity.
