@@ -666,6 +666,9 @@ fn addrs_reports_the_actual_bound_ports_incl_fallback() {
             "{a} must end in our PeerId"
         );
         let port = tcp_port(a);
+        // Windows: libp2p-tcp sets SO_REUSEADDR, which there lets a second socket bind a port a
+        // std listener holds (no SO_EXCLUSIVEADDRUSE), so the fallback is not forced on Windows.
+        #[cfg(not(windows))]
         assert_ne!(
             port, derived_taken,
             "the derived port is held by someone else"

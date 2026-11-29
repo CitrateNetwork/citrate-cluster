@@ -31,6 +31,10 @@ pub trait MeshTransport: ClusterTransport {
     /// HUP-S8.4: the addresses another machine can dial this node on for this group, each naming
     /// this node's peer id (what a group seed carries). A transport with no network refuses.
     fn seed_addrs(&self) -> Result<Vec<String>, String>;
+    /// L7-WP07: every address this group's swarm is listening on right now, each ending in this
+    /// node's peer id for the group. These are the ports actually bound (an ephemeral fallback
+    /// included), unfiltered, for the local client only. A transport with no network refuses.
+    fn listen_addrs(&self) -> Result<Vec<String>, String>;
     /// V60 S0-NAT-SPIKE: how a connected peer is reached, `"direct"` or `"relayed"`. `None` when
     /// the transport does not know (the in-process transport has no network path to report).
     fn link(&self, _addr: &str) -> Option<&'static str> {
@@ -92,6 +96,9 @@ impl MeshTransport for InProcessTransport {
         Err(NO_MESH.to_string())
     }
     fn seed_addrs(&self) -> Result<Vec<String>, String> {
+        Err(NO_MESH.to_string())
+    }
+    fn listen_addrs(&self) -> Result<Vec<String>, String> {
         Err(NO_MESH.to_string())
     }
 }

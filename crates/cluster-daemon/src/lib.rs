@@ -416,6 +416,29 @@ impl<T: MeshTransport> ClusterDaemon<T> {
         s.transport_mut().add_peers(&seed.addrs)
     }
 
+    /// L7-WP07: dial peers citrate-core matched to this member's linked machines (tailnet auto-fill).
+    /// The group must be joined and every address must end in `/p2p/<peer id>`
+    /// ([`libp2p_transport::require_p2p_suffix`]); nothing is dialed unless all of them do. Returns
+    /// how many addresses will be dialed. Locations only: admission is unchanged, so a peer that is
+    /// not on this group's roster or DeviceLinks is still refused at identify.
+    pub fn add_peers(&mut self, group: &str, addrs: &[String]) -> Result<usize, String> {
+        let Some(s) = self.groups.get_mut(group) else {
+            return Err(format!("not in group {group}"));
+        };
+        libp2p_transport::require_p2p_suffix(addrs)?;
+        s.transport_mut().add_peers(addrs)
+    }
+
+    /// L7-WP07: the addresses this group's swarm is listening on right now (the ports actually
+    /// bound, an ephemeral fallback included), each ending in this node's peer id for the group.
+    /// Empty while the listener is still coming up. Unknown group, or no network → `Err`.
+    pub fn addrs(&self, group: &str) -> Result<Vec<String>, String> {
+        let Some(s) = self.groups.get(group) else {
+            return Err(format!("not in group {group}"));
+        };
+        s.transport().listen_addrs()
+    }
+
     /// This node leaves the group's mesh (drop the session; the transport tears down on drop). Also
     /// forgets the group's co-pinned shared set so a later re-join starts clean.
     pub fn leave(&mut self, group: &str) {

@@ -275,6 +275,9 @@ impl crate::transport::MeshTransport for RecordingTransport {
     fn seed_addrs(&self) -> Result<Vec<String>, String> {
         Err(crate::transport::NO_MESH.to_string())
     }
+    fn listen_addrs(&self) -> Result<Vec<String>, String> {
+        Err(crate::transport::NO_MESH.to_string())
+    }
 }
 
 #[test]
