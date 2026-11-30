@@ -5,18 +5,16 @@
 //! The layer is chosen by multistream-select INSIDE the Noise session, so a machine in the middle
 //! cannot strip it (it cannot touch the negotiation). The modes (`CITRATE_CLUSTER_PQ_INNER`):
 //! - `required`: the dialer offers only pq-inner and the listener accepts only pq-inner; a peer
-//!   without it fails to connect. A member reached only over a relayed circuit (Noise only until
-//!   part 2b) stays gated, with no gossip either way, until a direct pq-inner connection admits it,
-//!   and a circuit to an admitted member is closed.
+//!   without it fails to connect, directly or through a relay.
 //! - `preferred` (the default during the mixed-version window): the dialer offers pq-inner, then
 //!   yamux; the listener accepts either. Two current daemons always end up on pq-inner; a daemon
-//!   that predates it negotiates yamux directly and the link reports `classical`. `preferred`
-//!   also admits members over relayed circuits, which report `classical`.
+//!   that predates it negotiates yamux directly and the link reports `classical`.
 //! - `off`: no pq-inner (a peer in `required` mode refuses this one).
 //!
 //! The binding: both Noise-authenticated PeerIds (the outer channel authenticated them, so
-//! `LinkAuth::OuterChannel`) and the group id as the context. A connection to a relay hop and a
-//! relayed circuit do not run it (part 2b covers circuits); they report `classical`.
+//! `LinkAuth::OuterChannel`) and the group id as the context. Part 2b: a circuit through a relay to
+//! a member runs the same upgrade (the relay only forwards bytes). The hop to the relay itself does
+//! not (the relay is not a member and does not run pq-inner).
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};

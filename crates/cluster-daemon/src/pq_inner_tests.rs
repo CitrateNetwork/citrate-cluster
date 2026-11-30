@@ -273,76 +273,123 @@ fn circuit_seed(t: &Libp2pTransport) -> Multiaddr {
     panic!("no circuit reservation");
 }
 
-/// A knows B only by B's relayed (circuit) address. Watches A for `within`; returns
-/// (ever connected, every sample while connected was direct + hybrid).
+/// What A and B saw of each other while watched.
+#[derive(Debug, Default)]
+struct Seen {
+    connected: bool,
+    relayed: bool,
+    every_sample_hybrid: bool,
+    any_sample_classical: bool,
+}
+
+/// A (mode `ma`) knows B (mode `mb`) only by B's relayed (circuit) address; both watched for
+/// `within`.
 fn through_relay(
-    mode: PqInnerMode,
-    sa: u8,
-    sb: u8,
-    sr: u8,
+    ma: PqInnerMode,
+    mb: PqInnerMode,
+    seeds: (u8, u8, u8),
     group: &str,
     within: Duration,
-) -> (bool, bool) {
+) -> Seen {
+    let (sa, sb, sr) = seeds;
     let (_r, raddr) = relay(sr, &[(sa, group), (sb, group)]);
-    let mut a = member_via(sa, group, mode, vec![raddr.clone()]);
-    let mut b = member_via(sb, group, mode, vec![raddr]);
+    let mut a = member_via(sa, group, ma, vec![raddr.clone()]);
+    let mut b = member_via(sb, group, mb, vec![raddr]);
     let addr_a = a.self_address().to_string();
     let addr_b = b.self_address().to_string();
     a.authorize(&addr_b);
     b.authorize(&addr_a);
     let c = circuit_seed(&b);
     a.add_peers(&[c.to_string()]).expect("seeded");
-    let (mut ever, mut strict) = (false, true);
+    let mut seen = Seen {
+        every_sample_hybrid: true,
+        ..Seen::default()
+    };
     let deadline = Instant::now() + within;
     while Instant::now() < deadline {
         for (t, peer) in [(&a, &addr_b), (&b, &addr_a)] {
             if t.connected().contains(peer) {
-                ever = true;
-                if t.link(peer) != Some("direct") || t.link_pq(peer) != Some("hybrid") {
-                    strict = false;
+                seen.connected = true;
+                seen.relayed |= t.link(peer) == Some("relayed");
+                match t.link_pq(peer) {
+                    Some("hybrid") => {}
+                    Some("classical") => {
+                        seen.any_sample_classical = true;
+                        seen.every_sample_hybrid = false;
+                    }
+                    _ => seen.every_sample_hybrid = false,
                 }
             }
         }
         sleep(Duration::from_millis(20));
     }
-    (ever, strict)
+    seen
 }
 
 #[test]
-fn preferred_admits_a_member_over_a_relayed_classical_circuit() {
-    // The contrast: the same setup forms a mesh in `preferred`, first over the circuit.
-    let (ever, strict) = through_relay(
+fn two_current_members_link_hybrid_through_a_relay() {
+    // Part 2b: the circuit runs pq-inner too, so the link is hybrid from the first (relayed)
+    // admission on, before any hole punch.
+    let seen = through_relay(
         PqInnerMode::Preferred,
-        0x81,
-        0x82,
-        0x80,
+        PqInnerMode::Preferred,
+        (0x81, 0x82, 0x80),
         "g-pq-relay-pref",
         Duration::from_secs(8),
     );
-    assert!(ever, "A and B meshed through the relay");
-    assert!(
-        !strict,
-        "at least one sample saw the relayed classical link"
-    );
+    assert!(seen.connected, "A and B meshed through the relay: {seen:?}");
+    assert!(seen.every_sample_hybrid, "never classical: {seen:?}");
 }
 
 #[test]
 fn required_refuses_a_relayed_classical_circuit() {
-    // Reviewer R4 on cluster#31: `required` must never admit (or gossip over) a member reached
-    // only through a Noise-only circuit. Admission may happen once DCUtR gives a direct pq-inner
-    // connection; every sample while admitted must be direct + hybrid.
-    let (_ever, strict) = through_relay(
+    // Reviewer R4 on cluster#31: `required` never admits (or gossips over) a member over a link
+    // that did not run pq-inner. Since part 2b a circuit runs it, so required members mesh through
+    // a relay hybrid.
+    let seen = through_relay(
         PqInnerMode::Required,
-        0x84,
-        0x85,
-        0x83,
+        PqInnerMode::Required,
+        (0x84, 0x85, 0x83),
         "g-pq-relay-req",
         Duration::from_secs(8),
     );
     assert!(
-        strict,
-        "a required member was admitted over a classical link"
+        seen.connected,
+        "required members mesh through a relay: {seen:?}"
     );
+    assert!(
+        seen.every_sample_hybrid,
+        "a required member was admitted over a classical link: {seen:?}"
+    );
+}
+
+#[test]
+fn a_pre_pq_peer_still_meshes_through_a_relay_classical() {
+    // Mixed-version window over a relay: a preferred member and a peer without pq-inner (`off`).
+    let seen = through_relay(
+        PqInnerMode::Preferred,
+        PqInnerMode::Off,
+        (0x87, 0x88, 0x86),
+        "g-pq-relay-mixed",
+        Duration::from_secs(8),
+    );
+    assert!(seen.connected, "{seen:?}");
+    assert!(
+        seen.any_sample_classical && !seen.every_sample_hybrid,
+        "reported classical: {seen:?}"
+    );
+}
+
+#[test]
+fn a_required_member_refuses_a_pre_pq_peer_through_a_relay() {
+    let seen = through_relay(
+        PqInnerMode::Required,
+        PqInnerMode::Off,
+        (0x8a, 0x8b, 0x89),
+        "g-pq-relay-refuse",
+        Duration::from_secs(6),
+    );
+    assert!(!seen.connected, "{seen:?}");
 }
 
 #[test]
