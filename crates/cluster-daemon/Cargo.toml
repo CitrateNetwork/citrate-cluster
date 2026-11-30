@@ -51,3 +51,8 @@ zeroize = { workspace = true }
 # CL-B-006/CL-B-007: umask the control socket at bind time, peer-uid check (getpeereid), and stat the
 # 0600 seed/bearer files before reading them. Already in the tree via tokio/libp2p; declared directly.
 libc = "0.2"
+# L9-WP16: the PQ inner channel (/citrate/pq-inner/1.0.0) between Noise and yamux on direct mesh
+# links (src/pq_inner.rs). Git rev dep only (citrate-pqc is never published). Rule 12: federation
+# [[drift]] row consumer = "citrate-cluster", file = "crates/cluster-daemon/Cargo.toml",
+# pin_field = "citrate-pqc". `async` = the futures-io adapter; no `sig`, no `hazmat`.
+citrate-pqc = { git = "https://github.com/CitrateNetwork/citrate-pqc", rev = "2e4de95ee7c337f4cb2a03637849c85c204d4e7f", default-features = false, features = ["async"] }

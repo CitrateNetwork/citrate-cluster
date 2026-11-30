@@ -291,6 +291,11 @@ struct Shared {
     links: BTreeMap<String, LinkKind>,
     /// V60 S0-NAT-SPIKE: NAT traversal counters.
     nat: NatStats,
+    /// L9-WP16: which connected addresses have a direct connection running the PQ inner layer
+    /// (keys ⊆ `connected`).
+    links_pq: BTreeMap<String, bool>,
+    /// L9-WP16: written by the connection upgrade, read by `refresh_links`.
+    pq: crate::pq_inner::PqLinks,
 }
 
 /// The libp2p-backed [`MeshTransport`]. One instance == one group's mesh (one topic, one swarm).
@@ -322,6 +327,8 @@ pub struct LinkSettings {
     /// Listen and dial only on private-link addresses, refuse relays
     /// ([`crate::private_only`]).
     pub private_only: bool,
+    /// L9-WP16: the PQ inner layer on direct mesh connections ([`crate::pq_inner`]).
+    pub pq_inner: crate::pq_inner::PqInnerMode,
 }
 
 impl Drop for Libp2pTransport {
@@ -427,8 +434,13 @@ impl Libp2pTransport {
         };
         let local_peer = keypair.public().to_peer_id();
 
-        let shared = Arc::new(Mutex::new(Shared::default()));
+        let pq_links = crate::pq_inner::PqLinks::default();
+        let shared = Arc::new(Mutex::new(Shared {
+            pq: pq_links.clone(),
+            ..Shared::default()
+        }));
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<SwarmCmd>();
+        let pq_mode = links.pq_inner;
 
         let topic_name = cfg.group_id.clone();
         let topic_task = topic_name.clone();
@@ -448,6 +460,7 @@ impl Libp2pTransport {
                 relay_ids,
                 agent,
                 private_only,
+                (pq_mode, pq_links),
             )?;
             let topic = gossipsub::IdentTopic::new(topic_task.clone());
             swarm
@@ -638,6 +651,14 @@ impl MeshTransport for Libp2pTransport {
             .and_then(|s| s.links.get(&a).map(|k| k.as_str()))
     }
 
+    fn link_pq(&self, addr: &str) -> Option<&'static str> {
+        let a = canonical_address(addr)?;
+        self.shared
+            .lock()
+            .ok()
+            .and_then(|s| s.links_pq.get(&a).map(|h| crate::pq_inner::link_pq_str(*h)))
+    }
+
     fn seed_addrs(&self) -> Result<Vec<String>, String> {
         self.seed_multiaddrs()
             .map(|v| v.iter().map(Multiaddr::to_string).collect())
@@ -755,6 +776,8 @@ pub struct NodeConfig {
     /// V60 S0-NAT-SPIKE: `CITRATE_CLUSTER_RELAYS`, comma-separated relay multiaddrs. Every group's
     /// swarm reserves on them. Unset: no relay.
     pub relays: Vec<Multiaddr>,
+    /// L9-WP16: `CITRATE_CLUSTER_PQ_INNER` (`required`, `preferred` (default), `off`).
+    pub pq_inner: crate::pq_inner::PqInnerMode,
 }
 
 impl NodeConfig {
@@ -834,6 +857,10 @@ impl NodeConfig {
             crate::private_only::check_private_only(&all, &bootstrap, &relays)?;
         }
 
+        let pq_inner = crate::pq_inner::PqInnerMode::parse(
+            std::env::var(crate::pq_inner::PQ_INNER_ENV).ok().as_deref(),
+        )?;
+
         Ok(NodeConfig {
             secret,
             listen,
@@ -843,6 +870,7 @@ impl NodeConfig {
             bootstrap,
             mdns,
             relays,
+            pq_inner,
         })
     }
 
@@ -859,6 +887,7 @@ impl NodeConfig {
             bootstrap: Vec::new(),
             mdns: false,
             relays: Vec::new(),
+            pq_inner: crate::pq_inner::PqInnerMode::default(),
         }
     }
 
@@ -988,6 +1017,7 @@ impl Libp2pFactory {
             let links = LinkSettings {
                 extra_listen: listens[1..].to_vec(),
                 private_only: self.node.private_only,
+                pq_inner: self.node.pq_inner,
             };
             Libp2pTransport::new_with_links(cfg, links, Arc::clone(&self.rt))
         };
@@ -1011,6 +1041,7 @@ fn build_swarm(
     relay_ids: BTreeSet<PeerId>,
     agent: Option<String>,
     private_only: bool,
+    (pq_mode, pq_links): (crate::pq_inner::PqInnerMode, crate::pq_inner::PqLinks),
 ) -> Result<Swarm<ClusterBehaviour>, TransportError> {
     // CL-B-009: bind the Noise session to the group by using the group id as the handshake prologue,
     // so a session is cryptographically scoped to the cluster it claims — a peer serving a different
@@ -1021,10 +1052,15 @@ fn build_swarm(
     // a relay is its own Noise session and keeps the group prologue (the relay-client upgrade below).
     let prologue = group_id.as_bytes().to_vec();
     let circuit_prologue = prologue.clone();
+    let pq = PqSettings {
+        mode: pq_mode,
+        context: crate::pq_inner::group_context(group_id),
+        links: pq_links,
+    };
     let swarm = SwarmBuilder::with_existing_identity(keypair)
         .with_tokio()
         .with_other_transport(|k: &identity::Keypair| {
-            mesh_tcp_transport(k, prologue, relay_ids, private_only)
+            mesh_tcp_transport(k, prologue, relay_ids, private_only, pq)
         })
         .map_err(|e| TransportError::Build(format!("tcp: {e}")))?
         .with_relay_client(
@@ -1095,17 +1131,21 @@ fn mesh_tcp_transport(
     group_prologue: Vec<u8>,
     relay_ids: BTreeSet<PeerId>,
     private_only: bool,
+    pq: PqSettings,
 ) -> Boxed<MeshConn> {
     let key = key.clone();
     let tcp = tcp::tokio::Transport::new(tcp::Config::default().nodelay(true));
     let upgrade = move |stream, endpoint: ConnectedPoint| {
-        let prologue = if dials_a_relay(&endpoint, &relay_ids) {
+        let to_relay = dials_a_relay(&endpoint, &relay_ids);
+        let prologue = if to_relay {
             RELAY_PROLOGUE.to_vec()
         } else {
             group_prologue.clone()
         };
+        // The hop to a relay is not a member link and the relay does not run pq-inner.
+        let pq = pq.for_connection(to_relay);
         let key = key.clone();
-        async move { secure_and_multiplex(stream, endpoint, &key, prologue).await }
+        async move { secure_and_multiplex(stream, endpoint, &key, prologue, pq).await }
     };
     // L7-WP10: private-only filters every TCP listen, dial and inbound connection by range.
     if private_only {
@@ -1137,17 +1177,35 @@ fn io_err(e: impl std::fmt::Display) -> std::io::Error {
     std::io::Error::other(e.to_string())
 }
 
-/// Negotiate and run Noise (with `prologue`) and then yamux on `stream`, as dialer or listener per
-/// `endpoint` (a hole-punch dial with a listener `role_override` takes the listener side).
+/// L9-WP16: the PQ inner settings of one swarm (cloned into each connection upgrade).
+#[derive(Clone)]
+struct PqSettings {
+    mode: crate::pq_inner::PqInnerMode,
+    context: &'static [u8],
+    links: crate::pq_inner::PqLinks,
+}
+
+impl PqSettings {
+    /// The settings for one connection: `Off` (and not recorded) for the hop to a relay.
+    fn for_connection(&self, to_relay: bool) -> Option<PqSettings> {
+        (!to_relay).then(|| self.clone())
+    }
+}
+
+/// Negotiate and run Noise (with `prologue`), then (L9-WP16) the PQ inner layer per `pq`, then
+/// yamux on `stream`, as dialer or listener per `endpoint` (a hole-punch dial with a listener
+/// `role_override` takes the listener side). `pq` is `None` for the hop to a relay.
 async fn secure_and_multiplex<S>(
     stream: S,
     endpoint: ConnectedPoint,
     key: &identity::Keypair,
     prologue: Vec<u8>,
+    pq: Option<PqSettings>,
 ) -> Result<MeshConn, std::io::Error>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    use crate::pq_inner::{self, PqInnerMode};
     use multistream_select::{dialer_select_proto, listener_select_proto, Version};
     let outbound = matches!(
         &endpoint,
@@ -1167,18 +1225,58 @@ where
             .map_err(io_err)?;
         noise.upgrade_inbound(io, proto).await.map_err(io_err)?
     };
+    let mode = pq.as_ref().map_or(PqInnerMode::Off, |p| p.mode);
+    // Inside Noise: which layer comes next. `required` offers or accepts only pq-inner;
+    // `preferred` puts it first, yamux second; `off` is yamux alone (today's stack).
+    let mut next: Vec<&'static str> = Vec::new();
+    if mode != PqInnerMode::Off {
+        next.push(pq_inner::PROTOCOL);
+    }
+    if mode != PqInnerMode::Required {
+        next.extend(yamux::Config::default().protocol_info());
+    }
+    let (chosen, io) = if outbound {
+        dialer_select_proto(secured, next, Version::V1)
+            .await
+            .map_err(io_err)?
+    } else {
+        listener_select_proto(secured, next).await.map_err(io_err)?
+    };
+    if chosen != pq_inner::PROTOCOL {
+        if let Some(p) = &pq {
+            p.links.record(peer, false);
+        }
+        let mux = yamux::Config::default();
+        let muxer = if outbound {
+            mux.upgrade_outbound(io, chosen).await.map_err(io_err)?
+        } else {
+            mux.upgrade_inbound(io, chosen).await.map_err(io_err)?
+        };
+        return Ok((peer, StreamMuxerBox::new(muxer)));
+    }
+    let Some(p) = pq else {
+        return Err(io_err("pq-inner chosen without settings"));
+    };
+    let binding = pq_inner::binding(&key.public().to_peer_id(), &peer, p.context);
+    let inner = if outbound {
+        citrate_pqc::channel::client(io, &binding).await
+    } else {
+        citrate_pqc::channel::server(io, &binding).await
+    }
+    .map_err(|e| io_err(format!("pq-inner: {e:?}")))?;
     let mux = yamux::Config::default();
     let muxer = if outbound {
-        let (proto, io) = dialer_select_proto(secured, mux.protocol_info(), Version::V1Lazy)
+        let (proto, io) = dialer_select_proto(inner, mux.protocol_info(), Version::V1Lazy)
             .await
             .map_err(io_err)?;
         mux.upgrade_outbound(io, proto).await.map_err(io_err)?
     } else {
-        let (proto, io) = listener_select_proto(secured, mux.protocol_info())
+        let (proto, io) = listener_select_proto(inner, mux.protocol_info())
             .await
             .map_err(io_err)?;
         mux.upgrade_inbound(io, proto).await.map_err(io_err)?
     };
+    p.links.record(peer, true);
     Ok((peer, StreamMuxerBox::new(muxer)))
 }
 
@@ -1188,7 +1286,12 @@ fn refresh_links(
     peer_addr: &HashMap<PeerId, String>,
     shared: &Arc<Mutex<Shared>>,
 ) {
+    let pq_links = match shared.lock() {
+        Ok(s) => s.pq.clone(),
+        Err(_) => return,
+    };
     let mut links: BTreeMap<String, LinkKind> = BTreeMap::new();
+    let mut links_pq: BTreeMap<String, bool> = BTreeMap::new();
     for (peer, kind) in conn_kind.values() {
         let Some(address) = peer_addr.get(peer) else {
             continue;
@@ -1197,10 +1300,16 @@ fn refresh_links(
         if *kind == LinkKind::Direct {
             *e = LinkKind::Direct;
         }
+        // L9-WP16: hybrid when a direct connection to the peer runs pq-inner (circuits do not yet).
+        let hybrid = *kind == LinkKind::Direct && pq_links.is_hybrid(peer);
+        let h = links_pq.entry(address.clone()).or_insert(hybrid);
+        *h |= hybrid;
     }
     if let Ok(mut s) = shared.lock() {
         links.retain(|a, _| s.connected.contains(a));
+        links_pq.retain(|a, _| s.connected.contains(a));
         s.links = links;
+        s.links_pq = links_pq;
     }
 }
 
@@ -1862,3 +1971,7 @@ mod libp2p_discovery_tests;
 #[cfg(test)]
 #[path = "libp2p_relay_tests.rs"]
 mod libp2p_relay_tests;
+
+#[cfg(test)]
+#[path = "pq_inner_tests.rs"]
+mod pq_inner_tests;

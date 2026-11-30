@@ -162,6 +162,7 @@ fn a_peer_view_without_a_link_serializes_as_before() {
         online: false,
         member: None,
         link: None,
+        link_pq: None,
     };
     let json = serde_json::to_string(&v).expect("json");
     assert!(

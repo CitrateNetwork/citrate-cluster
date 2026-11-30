@@ -20,6 +20,7 @@ pub mod devices;
 pub mod group_key;
 pub mod ipc;
 pub mod libp2p_transport;
+pub mod pq_inner;
 pub mod private_only;
 pub mod relay_node;
 pub mod server;
@@ -494,11 +495,16 @@ impl<T: MeshTransport> ClusterDaemon<T> {
                     .then(|| s.transport().link(&address))
                     .flatten()
                     .map(str::to_string);
+                let link_pq = online
+                    .then(|| s.transport().link_pq(&address))
+                    .flatten()
+                    .map(str::to_string);
                 PeerView {
                     address,
                     online,
                     member,
                     link,
+                    link_pq,
                 }
             })
             .collect()

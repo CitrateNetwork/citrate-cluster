@@ -285,6 +285,7 @@ fn a_private_only_swarm_will_not_start_on_an_unspecified_or_relayed_setup() {
     let private = LinkSettings {
         extra_listen: Vec::new(),
         private_only: true,
+        ..LinkSettings::default()
     };
     let r = Libp2pTransport::new_with_links(
         swarm_cfg("/ip4/0.0.0.0/tcp/0"),
@@ -308,6 +309,7 @@ fn a_swarm_listens_on_every_address_of_the_list() {
         LinkSettings {
             extra_listen: vec![ma("/ip4/127.0.0.1/tcp/0"), ma("/ip4/0.0.0.0/tcp/0")],
             private_only: false,
+            ..LinkSettings::default()
         },
         rt,
     )
