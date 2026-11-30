@@ -18,6 +18,10 @@ fn test_secret(seed: u8) -> [u8; 32] {
 }
 
 fn member(seed: u8, group: &str, mode: PqInnerMode) -> Libp2pTransport {
+    member_via(seed, group, mode, vec![])
+}
+
+fn member_via(seed: u8, group: &str, mode: PqInnerMode, relays: Vec<Multiaddr>) -> Libp2pTransport {
     let rt = Arc::new(swarm_runtime().expect("runtime"));
     Libp2pTransport::new_with_links(
         Libp2pConfig {
@@ -26,7 +30,7 @@ fn member(seed: u8, group: &str, mode: PqInnerMode) -> Libp2pTransport {
             group_id: group.to_string(),
             bootstrap: vec![],
             mdns: false,
-            relays: vec![],
+            relays,
         },
         LinkSettings {
             pq_inner: mode,
@@ -223,4 +227,136 @@ fn a_peer_view_carries_link_pq_only_when_known() {
     let old: crate::ipc::PeerView =
         serde_json::from_str(r#"{"address":"ab","online":true}"#).expect("older daemon");
     assert_eq!(old.link_pq, None);
+}
+
+/// A relay allowing the group swarms of `(device seed, group)` (as in libp2p_relay_tests).
+fn relay(seed: u8, allowed: &[(u8, &str)]) -> (crate::relay_node::RelayNode, Multiaddr) {
+    let allowed: Vec<PeerId> = allowed
+        .iter()
+        .map(|(s, g)| {
+            crate::group_key::derive_group_keypair(&test_secret(*s), g)
+                .expect("derive")
+                .public()
+                .to_peer_id()
+        })
+        .collect();
+    let r = crate::relay_node::RelayNode::start(
+        test_secret(seed),
+        "/ip4/127.0.0.1/tcp/0".parse().expect("loopback"),
+        &allowed,
+    )
+    .expect("relay starts");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Some(a) = r.listeners().expect("listeners").into_iter().next() {
+            let id = r.peer_id();
+            return (r, a.with(Protocol::P2p(id)));
+        }
+        sleep(Duration::from_millis(20));
+    }
+    panic!("relay listener never came up");
+}
+
+fn circuit_seed(t: &Libp2pTransport) -> Multiaddr {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if let Some(a) = t
+            .seed_multiaddrs()
+            .expect("seed")
+            .into_iter()
+            .find(|a| a.iter().any(|p| matches!(p, Protocol::P2pCircuit)))
+        {
+            return a;
+        }
+        sleep(Duration::from_millis(50));
+    }
+    panic!("no circuit reservation");
+}
+
+/// A knows B only by B's relayed (circuit) address. Watches A for `within`; returns
+/// (ever connected, every sample while connected was direct + hybrid).
+fn through_relay(
+    mode: PqInnerMode,
+    sa: u8,
+    sb: u8,
+    sr: u8,
+    group: &str,
+    within: Duration,
+) -> (bool, bool) {
+    let (_r, raddr) = relay(sr, &[(sa, group), (sb, group)]);
+    let mut a = member_via(sa, group, mode, vec![raddr.clone()]);
+    let mut b = member_via(sb, group, mode, vec![raddr]);
+    let addr_a = a.self_address().to_string();
+    let addr_b = b.self_address().to_string();
+    a.authorize(&addr_b);
+    b.authorize(&addr_a);
+    let c = circuit_seed(&b);
+    a.add_peers(&[c.to_string()]).expect("seeded");
+    let (mut ever, mut strict) = (false, true);
+    let deadline = Instant::now() + within;
+    while Instant::now() < deadline {
+        for (t, peer) in [(&a, &addr_b), (&b, &addr_a)] {
+            if t.connected().contains(peer) {
+                ever = true;
+                if t.link(peer) != Some("direct") || t.link_pq(peer) != Some("hybrid") {
+                    strict = false;
+                }
+            }
+        }
+        sleep(Duration::from_millis(20));
+    }
+    (ever, strict)
+}
+
+#[test]
+fn preferred_admits_a_member_over_a_relayed_classical_circuit() {
+    // The contrast: the same setup forms a mesh in `preferred`, first over the circuit.
+    let (ever, strict) = through_relay(
+        PqInnerMode::Preferred,
+        0x81,
+        0x82,
+        0x80,
+        "g-pq-relay-pref",
+        Duration::from_secs(8),
+    );
+    assert!(ever, "A and B meshed through the relay");
+    assert!(
+        !strict,
+        "at least one sample saw the relayed classical link"
+    );
+}
+
+#[test]
+fn required_refuses_a_relayed_classical_circuit() {
+    // Reviewer R4 on cluster#31: `required` must never admit (or gossip over) a member reached
+    // only through a Noise-only circuit. Admission may happen once DCUtR gives a direct pq-inner
+    // connection; every sample while admitted must be direct + hybrid.
+    let (_ever, strict) = through_relay(
+        PqInnerMode::Required,
+        0x84,
+        0x85,
+        0x83,
+        "g-pq-relay-req",
+        Duration::from_secs(8),
+    );
+    assert!(
+        strict,
+        "a required member was admitted over a classical link"
+    );
+}
+
+#[test]
+fn pq_records_survive_a_prune_while_fresh_or_live() {
+    let l = crate::pq_inner::PqLinks::default();
+    let p = PeerId::random();
+    l.record(p, true);
+    l.retain(&BTreeSet::new());
+    assert!(
+        l.is_hybrid(&p),
+        "a fresh record survives a prune (its connection may not be registered yet)"
+    );
+    assert_eq!(l.len(), 1);
+    let live: BTreeSet<PeerId> = [p].into_iter().collect();
+    l.retain(&live);
+    assert_eq!(l.len(), 1, "a live peer is kept");
 }

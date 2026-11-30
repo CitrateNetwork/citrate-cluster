@@ -5,10 +5,13 @@
 //! The layer is chosen by multistream-select INSIDE the Noise session, so a machine in the middle
 //! cannot strip it (it cannot touch the negotiation). The modes (`CITRATE_CLUSTER_PQ_INNER`):
 //! - `required`: the dialer offers only pq-inner and the listener accepts only pq-inner; a peer
-//!   without it fails to connect.
+//!   without it fails to connect. A member reached only over a relayed circuit (Noise only until
+//!   part 2b) stays gated, with no gossip either way, until a direct pq-inner connection admits it,
+//!   and a circuit to an admitted member is closed.
 //! - `preferred` (the default during the mixed-version window): the dialer offers pq-inner, then
 //!   yamux; the listener accepts either. Two current daemons always end up on pq-inner; a daemon
-//!   that predates it negotiates yamux directly and the link reports `classical`.
+//!   that predates it negotiates yamux directly and the link reports `classical`. `preferred`
+//!   also admits members over relayed circuits, which report `classical`.
 //! - `off`: no pq-inner (a peer in `required` mode refuses this one).
 //!
 //! The binding: both Noise-authenticated PeerIds (the outer channel authenticated them, so
@@ -17,6 +20,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use citrate_pqc::channel::{self, ChannelBinding, LinkAuth};
 use libp2p::PeerId;
@@ -100,12 +104,24 @@ pub fn binding(local: &PeerId, remote: &PeerId, context: &'static [u8]) -> Chann
 /// (keyed by the Noise-authenticated PeerId: the last connection upgraded to that peer wins) and
 /// read when the swarm reports its links.
 #[derive(Debug, Clone, Default)]
-pub struct PqLinks(Arc<Mutex<HashMap<PeerId, bool>>>);
+pub struct PqLinks(Arc<Mutex<HashMap<PeerId, (bool, Instant)>>>);
+
+/// How long a record outlives its peer's last connection, so an upgrade that finished but whose
+/// connection the swarm has not registered yet is never pruned.
+pub const RECORD_GRACE: Duration = Duration::from_secs(60);
 
 impl PqLinks {
     pub fn record(&self, peer: PeerId, hybrid: bool) {
         if let Ok(mut m) = self.0.lock() {
-            m.insert(peer, hybrid);
+            m.insert(peer, (hybrid, Instant::now()));
+        }
+    }
+
+    /// Forget peers with no live connection whose record is older than [`RECORD_GRACE`], so the
+    /// map stays bounded by the live peers plus the last minute's handshakes.
+    pub fn retain(&self, live: &BTreeSet<PeerId>) {
+        if let Ok(mut m) = self.0.lock() {
+            m.retain(|p, (_, at)| live.contains(p) || at.elapsed() < RECORD_GRACE);
         }
     }
 
@@ -113,7 +129,16 @@ impl PqLinks {
     pub fn is_hybrid(&self, peer: &PeerId) -> bool {
         self.0
             .lock()
-            .map(|m| m.get(peer).copied().unwrap_or(false))
+            .map(|m| m.get(peer).is_some_and(|(h, _)| *h))
             .unwrap_or(false)
+    }
+
+    /// How many peers are recorded (tests).
+    pub fn len(&self) -> usize {
+        self.0.lock().map(|m| m.len()).unwrap_or(0)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 }

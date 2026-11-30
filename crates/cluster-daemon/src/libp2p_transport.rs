@@ -296,6 +296,9 @@ struct Shared {
     links_pq: BTreeMap<String, bool>,
     /// L9-WP16: written by the connection upgrade, read by `refresh_links`.
     pq: crate::pq_inner::PqLinks,
+    /// L9-WP16: `required` mode. A member is admitted only over a direct connection that runs
+    /// pq-inner; a relayed (classical) circuit to it stays gated and is closed once it is admitted.
+    pq_required: bool,
 }
 
 /// The libp2p-backed [`MeshTransport`]. One instance == one group's mesh (one topic, one swarm).
@@ -435,12 +438,13 @@ impl Libp2pTransport {
         let local_peer = keypair.public().to_peer_id();
 
         let pq_links = crate::pq_inner::PqLinks::default();
+        let pq_mode = links.pq_inner;
         let shared = Arc::new(Mutex::new(Shared {
             pq: pq_links.clone(),
+            pq_required: pq_mode == crate::pq_inner::PqInnerMode::Required,
             ..Shared::default()
         }));
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<SwarmCmd>();
-        let pq_mode = links.pq_inner;
 
         let topic_name = cfg.group_id.clone();
         let topic_task = topic_name.clone();
@@ -1280,6 +1284,18 @@ where
     Ok((peer, StreamMuxerBox::new(muxer)))
 }
 
+/// L9-WP16: whether `peer` has a direct connection that runs pq-inner.
+fn has_direct_hybrid(
+    conn_kind: &HashMap<ConnectionId, (PeerId, LinkKind)>,
+    peer: &PeerId,
+    pq: &crate::pq_inner::PqLinks,
+) -> bool {
+    pq.is_hybrid(peer)
+        && conn_kind
+            .values()
+            .any(|(p, k)| p == peer && *k == LinkKind::Direct)
+}
+
 /// V60 S0-NAT-SPIKE: recompute how each admitted address is reached from its live connections.
 fn refresh_links(
     conn_kind: &HashMap<ConnectionId, (PeerId, LinkKind)>,
@@ -1305,6 +1321,8 @@ fn refresh_links(
         let h = links_pq.entry(address.clone()).or_insert(hybrid);
         *h |= hybrid;
     }
+    let live: BTreeSet<PeerId> = conn_kind.values().map(|(p, _)| *p).collect();
+    pq_links.retain(&live);
     if let Ok(mut s) = shared.lock() {
         links.retain(|a, _| s.connected.contains(a));
         links_pq.retain(|a, _| s.connected.contains(a));
@@ -1408,6 +1426,11 @@ async fn swarm_loop(
 ) {
     // PeerId → resolved member address, for authenticated senders we have identified.
     let mut peer_addr: HashMap<PeerId, String> = HashMap::new();
+    // L9-WP16: `required` mode (see `Shared::pq_required`).
+    let (pq_required, pq_links) = shared
+        .lock()
+        .map(|s| (s.pq_required, s.pq.clone()))
+        .unwrap_or((true, crate::pq_inner::PqLinks::default()));
     // V60 S0-NAT-SPIKE: the configured relays (identified, kept connected, never admitted), the
     // circuit listener held on each (None until listening or after it closed), and every live
     // connection's kind (direct or relayed).
@@ -1530,6 +1553,12 @@ async fn swarm_loop(
                     // `identify` admits it; the sweep above drops it if it never identifies.
                     SwarmEvent::ConnectionEstablished { peer_id, connection_id, endpoint, .. } => {
                         let kind = if endpoint.is_relayed() { LinkKind::Relayed } else { LinkKind::Direct };
+                        if pq_required && kind == LinkKind::Relayed && peer_addr.contains_key(&peer_id) {
+                            // L9-WP16: an admitted member is reached directly over pq-inner; a
+                            // classical circuit to it is not used.
+                            let _ = swarm.close_connection(connection_id);
+                            continue;
+                        }
                         conn_kind.insert(connection_id, (peer_id, kind));
                         if !peer_addr.contains_key(&peer_id) {
                             gate_peer(&mut swarm, &peer_id);
@@ -1608,7 +1637,28 @@ async fn swarm_loop(
                                 crate::group_key::verify(&info.agent_version, &topic_name, &peer_id)
                                     .filter(|a| is_authorized(a))
                             });
+                        if resolved.is_some()
+                            && pq_required
+                            && !has_direct_hybrid(&conn_kind, &peer_id, &pq_links)
+                        {
+                            // L9-WP16: `required`: a member reached only over a relayed circuit
+                            // (Noise only) stays gated, no gossip either way, until a direct
+                            // pq-inner connection (DCUtR or a dial) identifies it.
+                            gate_peer(&mut swarm, &peer_id);
+                            continue;
+                        }
                         if let Some(address) = resolved {
+                            if pq_required {
+                                let relayed: Vec<ConnectionId> = conn_kind
+                                    .iter()
+                                    .filter(|(_, (p, k))| *p == peer_id && *k == LinkKind::Relayed)
+                                    .map(|(c, _)| *c)
+                                    .collect();
+                                for c in relayed {
+                                    conn_kind.remove(&c);
+                                    let _ = swarm.close_connection(c);
+                                }
+                            }
                             let fresh = !peer_addr.contains_key(&peer_id);
                             peer_addr.insert(peer_id, address.clone());
                             ungate_peer(&mut swarm, &peer_id);
