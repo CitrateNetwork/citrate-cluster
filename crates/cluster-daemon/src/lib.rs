@@ -20,6 +20,7 @@ pub mod devices;
 pub mod group_key;
 pub mod ipc;
 pub mod libp2p_transport;
+pub mod private_only;
 pub mod relay_node;
 pub mod server;
 pub mod transport;
