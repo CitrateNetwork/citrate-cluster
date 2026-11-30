@@ -202,9 +202,11 @@ pub(crate) fn link_of(addr: &Multiaddr) -> LinkKind {
 pub struct NatStats {
     /// New reservations a relay accepted for us (renewals not counted).
     pub reservations_accepted: u64,
-    /// DCUtR hole punches that produced a direct connection.
+    /// DCUtR hole punches this side reports as producing a direct connection.
     pub hole_punch_ok: u64,
-    /// DCUtR hole punches that failed (the members stay on the relay).
+    /// DCUtR hole punches this side reports as failed (its own dial attempts ran out). This is
+    /// one side's view: the other side's dial may still produce the direct link (the Windows
+    /// listener-role case), so the link outcome is [`Libp2pTransport::links`], not this count.
     pub hole_punch_failed: u64,
 }
 
