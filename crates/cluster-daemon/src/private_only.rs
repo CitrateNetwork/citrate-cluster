@@ -155,6 +155,27 @@ pub fn check_private_only(
     Ok(())
 }
 
+/// The daemon's link settings from its env values: the listen list
+/// (`CITRATE_CLUSTER_LISTEN`) and whether private-only mode is on.
+///
+/// Private-only comes ONLY from `CITRATE_CLUSTER_PRIVATE_ONLY` (`private_only_env`). A list of
+/// private addresses does not turn it on, and without the flag nothing is filtered or refused
+/// here, so today's operator setups (`0.0.0.0`, public bootstrap peers, relays) start as before.
+/// With the flag, [`check_private_only`] runs on the listen list, `bootstrap` and `relays`.
+pub fn link_settings(
+    listen_env: &str,
+    private_only_env: Option<&str>,
+    bootstrap: &[Multiaddr],
+    relays: &[Multiaddr],
+) -> Result<(Vec<Multiaddr>, bool), String> {
+    let listen = parse_listen_list(listen_env)?;
+    let private_only = parse_private_only(private_only_env)?;
+    if private_only {
+        check_private_only(&listen, bootstrap, relays)?;
+    }
+    Ok((listen, private_only))
+}
+
 /// Refuse a set of addresses to dial unless every one is allowed (private-only on). Off: allowed.
 pub fn check_dial_set(private_only: bool, addrs: &[Multiaddr]) -> Result<(), String> {
     if !private_only {
