@@ -19,12 +19,14 @@ on:
       - ".github/workflows/tla-models.yml"
       - "formal/**"
       - "crates/cluster-core/**"
+      - "crates/cluster-daemon/**"
   push:
     branches: [main]
     paths:
       - ".github/workflows/tla-models.yml"
       - "formal/**"
       - "crates/cluster-core/**"
+      - "crates/cluster-daemon/**"
 
 permissions:
   contents: read
