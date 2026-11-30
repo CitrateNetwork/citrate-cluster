@@ -14,7 +14,13 @@
 //! identity + gossipsub, one topic per group) — a cross-machine mesh. Otherwise it stays on the
 //! in-process transport (single node — real admission, no fan-out). The libp2p transport reads:
 //!
-//!   CITRATE_CLUSTER_LISTEN       listen multiaddr, e.g. /ip4/0.0.0.0/tcp/0 (selects libp2p)
+//!   CITRATE_CLUSTER_LISTEN       listen multiaddr, e.g. /ip4/0.0.0.0/tcp/0 (selects libp2p), or
+//!                                several comma-separated (L7-WP10: one per private-link address)
+//!   CITRATE_CLUSTER_PRIVATE_ONLY optional `1` (L7-WP10): listen and dial on private-link addresses
+//!                                only (RFC 1918, 100.64.0.0/10 tailnet and WARP, link-local, IPv6
+//!                                unique-local). An unspecified, loopback, public or DNS listen, a
+//!                                public bootstrap peer or any relay is refused at start-up; inbound
+//!                                connections from other addresses are dropped
 //!   CITRATE_CLUSTER_SEED_FILE    path to a 0600 file with the 32-byte hex secp256k1 secret — the
 //!                                Noise/peer identity is bound to this key. HUP-S8.1: this is the
 //!                                DEVICE key (random per machine, linked to the member by a signed

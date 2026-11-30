@@ -309,6 +309,19 @@ pub struct Libp2pTransport {
     local_peer: PeerId,
     shared: Arc<Mutex<Shared>>,
     cmd_tx: mpsc::UnboundedSender<SwarmCmd>,
+    /// L7-WP10: listen and dial on private-link addresses only, never through a relay.
+    private_only: bool,
+}
+
+/// L7-WP10: the link settings of one group's swarm beyond [`Libp2pConfig`]. The default is
+/// today's behaviour: one listen address, any address may be dialed.
+#[derive(Debug, Clone, Default)]
+pub struct LinkSettings {
+    /// More addresses to listen on, besides [`Libp2pConfig::listen`].
+    pub extra_listen: Vec<Multiaddr>,
+    /// Listen and dial only on private-link addresses, refuse relays
+    /// ([`crate::private_only`]).
+    pub private_only: bool,
 }
 
 impl Drop for Libp2pTransport {
@@ -364,6 +377,28 @@ impl Libp2pTransport {
     /// HUP-S8.4: like [`new`](Self::new), but the swarm task runs on `rt`, which other groups' swarms
     /// may share. Dropping the transport aborts only this group's task.
     pub fn new_on(cfg: Libp2pConfig, rt: Arc<Runtime>) -> Result<Self, TransportError> {
+        Self::new_with_links(cfg, LinkSettings::default(), rt)
+    }
+
+    /// L7-WP10: like [`new_on`](Self::new_on), with more listen addresses and, when
+    /// `links.private_only`, private-link addresses only (checked again here, so a caller cannot
+    /// start a private-only swarm on a public, unspecified or relayed address).
+    pub fn new_with_links(
+        cfg: Libp2pConfig,
+        links: LinkSettings,
+        rt: Arc<Runtime>,
+    ) -> Result<Self, TransportError> {
+        let mut listens = vec![cfg.listen.clone()];
+        for l in &links.extra_listen {
+            if !listens.contains(l) {
+                listens.push(l.clone());
+            }
+        }
+        let private_only = links.private_only;
+        if private_only {
+            crate::private_only::check_private_only(&listens, &cfg.bootstrap, &cfg.relays)
+                .map_err(TransportError::Build)?;
+        }
         if cfg.mdns && !MDNS_BUILT_IN {
             return Err(TransportError::Build(NO_MDNS_BUILD.to_string()));
         }
@@ -397,7 +432,6 @@ impl Libp2pTransport {
 
         let topic_name = cfg.group_id.clone();
         let topic_task = topic_name.clone();
-        let listen = cfg.listen.clone();
         let bootstrap = cfg.bootstrap.clone();
         let mdns_on = cfg.mdns;
         let relays = cfg.relays.clone();
@@ -407,19 +441,28 @@ impl Libp2pTransport {
         // listen + spawn under `block_on`; the spawned task then runs on the runtime's worker threads.
         let build = rt.block_on(async move {
             let relay_ids: BTreeSet<PeerId> = relays.iter().filter_map(bootstrap_peer_id).collect();
-            let mut swarm = build_swarm(keypair, &topic_task, mdns_on, relay_ids, agent)?;
+            let mut swarm = build_swarm(
+                keypair,
+                &topic_task,
+                mdns_on,
+                relay_ids,
+                agent,
+                private_only,
+            )?;
             let topic = gossipsub::IdentTopic::new(topic_task.clone());
             swarm
                 .behaviour_mut()
                 .gossipsub
                 .subscribe(&topic)
                 .map_err(|e| TransportError::Subscribe(format!("{e:?}")))?;
-            swarm
-                .listen_on(listen.clone())
-                .map_err(|e| TransportError::Listen {
-                    addr: listen.clone(),
-                    reason: e.to_string(),
-                })?;
+            for listen in &listens {
+                swarm
+                    .listen_on(listen.clone())
+                    .map_err(|e| TransportError::Listen {
+                        addr: listen.clone(),
+                        reason: e.to_string(),
+                    })?;
+            }
             for addr in &bootstrap {
                 // Tolerate transient dial failures — inbound admission still gates every peer.
                 let _ = swarm.dial(addr.clone());
@@ -443,6 +486,7 @@ impl Libp2pTransport {
             local_peer,
             shared,
             cmd_tx,
+            private_only,
         })
     }
 
@@ -512,6 +556,8 @@ impl Libp2pTransport {
     /// Network-dial a peer's multiaddr (bootstrap wiring). Admission still gates the resulting
     /// connection — dialing does not imply authorizing.
     pub fn dial_multiaddr(&self, addr: Multiaddr) -> Result<(), TransportError> {
+        crate::private_only::check_dial_set(self.private_only, std::slice::from_ref(&addr))
+            .map_err(TransportError::Build)?;
         self.cmd_tx
             .send(SwarmCmd::Dial(addr))
             .map_err(|_| TransportError::Closed)
@@ -576,6 +622,7 @@ impl MeshTransport for Libp2pTransport {
     /// `identify`, so a seed never lets anyone in by itself.
     fn add_peers(&mut self, addrs: &[String]) -> Result<usize, String> {
         let parsed = parse_peer_addrs(addrs, &self.local_peer)?;
+        crate::private_only::check_dial_set(self.private_only, &parsed)?;
         let n = parsed.len();
         self.cmd_tx
             .send(SwarmCmd::DialMany(parsed))
@@ -690,8 +737,12 @@ pub(crate) fn parse_peer_addrs(addrs: &[String], local: &PeerId) -> Result<Vec<M
 pub struct NodeConfig {
     /// The device's 32-byte secp256k1 secret (wiped on drop). Never crosses argv/env, only a 0600 file.
     secret: Zeroizing<[u8; 32]>,
-    /// `CITRATE_CLUSTER_LISTEN`: the base listen multiaddr.
+    /// `CITRATE_CLUSTER_LISTEN`: the base listen multiaddr (the first of the list).
     pub listen: Multiaddr,
+    /// L7-WP10: the rest of the comma-separated `CITRATE_CLUSTER_LISTEN` list.
+    pub extra_listen: Vec<Multiaddr>,
+    /// L7-WP10: `CITRATE_CLUSTER_PRIVATE_ONLY=1`, private-link addresses only, no relay.
+    pub private_only: bool,
     /// `CITRATE_CLUSTER_GROUP`: when set, the daemon serves only this group (the pre-HUP-S8.4 mode,
     /// kept so operator soak setups behave exactly as before).
     pub pinned_group: Option<String>,
@@ -737,10 +788,18 @@ impl NodeConfig {
                 .map_err(|_| "seed must be 32 bytes".to_string())?,
         );
 
-        let listen: Multiaddr = std::env::var("CITRATE_CLUSTER_LISTEN")
-            .map_err(|_| "CITRATE_CLUSTER_LISTEN is required".to_string())?
-            .parse()
-            .map_err(|e| format!("CITRATE_CLUSTER_LISTEN is not a multiaddr: {e}"))?;
+        // L7-WP10: one or more comma-separated listen addresses.
+        let mut listens = crate::private_only::parse_listen_list(
+            &std::env::var("CITRATE_CLUSTER_LISTEN")
+                .map_err(|_| "CITRATE_CLUSTER_LISTEN is required".to_string())?,
+        )?;
+        let listen = listens.remove(0);
+        let extra_listen = listens;
+        let private_only = crate::private_only::parse_private_only(
+            std::env::var(crate::private_only::PRIVATE_ONLY_ENV)
+                .ok()
+                .as_deref(),
+        )?;
 
         let pinned_group = match std::env::var("CITRATE_CLUSTER_GROUP") {
             Ok(g) if g.trim().is_empty() => return Err("CITRATE_CLUSTER_GROUP is empty".into()),
@@ -769,9 +828,17 @@ impl NodeConfig {
             parse_relay_addrs(&std::env::var("CITRATE_CLUSTER_RELAYS").unwrap_or_default())
                 .map_err(|e| format!("CITRATE_CLUSTER_RELAYS: {e}"))?;
 
+        if private_only {
+            let mut all = vec![listen.clone()];
+            all.extend(extra_listen.iter().cloned());
+            crate::private_only::check_private_only(&all, &bootstrap, &relays)?;
+        }
+
         Ok(NodeConfig {
             secret,
             listen,
+            extra_listen,
+            private_only,
             pinned_group,
             bootstrap,
             mdns,
@@ -786,6 +853,8 @@ impl NodeConfig {
         NodeConfig {
             secret: Zeroizing::new(secret),
             listen,
+            extra_listen: Vec::new(),
+            private_only: false,
             pinned_group: None,
             bootstrap: Vec::new(),
             mdns: false,
@@ -895,29 +964,38 @@ impl Libp2pFactory {
             return Err("empty group id".into());
         }
         let pinned = self.node.pinned_group.as_deref() == Some(group);
-        let listen = if pinned {
-            self.node.listen.clone()
+        let mut base = vec![self.node.listen.clone()];
+        base.extend(self.node.extra_listen.iter().cloned());
+        let listens = if pinned {
+            base
         } else {
-            group_listen(&self.node.listen, group)
+            crate::private_only::group_listens(&base, group)
         };
         let bootstrap = if pinned {
             self.node.bootstrap.clone()
         } else {
             Vec::new()
         };
-        let cfg = |listen: Multiaddr| Libp2pConfig {
-            secret: *self.node.secret,
-            listen,
-            group_id: group.to_string(),
-            bootstrap: bootstrap.clone(),
-            mdns: self.node.mdns,
-            relays: self.node.relays.clone(),
+        let start = |listens: &[Multiaddr]| {
+            let cfg = Libp2pConfig {
+                secret: *self.node.secret,
+                listen: listens[0].clone(),
+                group_id: group.to_string(),
+                bootstrap: bootstrap.clone(),
+                mdns: self.node.mdns,
+                relays: self.node.relays.clone(),
+            };
+            let links = LinkSettings {
+                extra_listen: listens[1..].to_vec(),
+                private_only: self.node.private_only,
+            };
+            Libp2pTransport::new_with_links(cfg, links, Arc::clone(&self.rt))
         };
-        match Libp2pTransport::new_on(cfg(listen.clone()), Arc::clone(&self.rt)) {
+        match start(&listens) {
             Ok(t) => Ok(t),
             Err(TransportError::Listen { .. }) if !pinned => {
-                Libp2pTransport::new_on(cfg(ephemeral(&listen)), Arc::clone(&self.rt))
-                    .map_err(|e| e.to_string())
+                let fallback: Vec<Multiaddr> = listens.iter().map(ephemeral).collect();
+                start(&fallback).map_err(|e| e.to_string())
             }
             Err(e) => Err(e.to_string()),
         }
@@ -932,6 +1010,7 @@ fn build_swarm(
     mdns_on: bool,
     relay_ids: BTreeSet<PeerId>,
     agent: Option<String>,
+    private_only: bool,
 ) -> Result<Swarm<ClusterBehaviour>, TransportError> {
     // CL-B-009: bind the Noise session to the group by using the group id as the handshake prologue,
     // so a session is cryptographically scoped to the cluster it claims — a peer serving a different
@@ -944,7 +1023,9 @@ fn build_swarm(
     let circuit_prologue = prologue.clone();
     let swarm = SwarmBuilder::with_existing_identity(keypair)
         .with_tokio()
-        .with_other_transport(|k: &identity::Keypair| mesh_tcp_transport(k, prologue, relay_ids))
+        .with_other_transport(|k: &identity::Keypair| {
+            mesh_tcp_transport(k, prologue, relay_ids, private_only)
+        })
         .map_err(|e| TransportError::Build(format!("tcp: {e}")))?
         .with_relay_client(
             move |k: &identity::Keypair| {
@@ -1013,19 +1094,27 @@ fn mesh_tcp_transport(
     key: &identity::Keypair,
     group_prologue: Vec<u8>,
     relay_ids: BTreeSet<PeerId>,
+    private_only: bool,
 ) -> Boxed<MeshConn> {
     let key = key.clone();
-    tcp::tokio::Transport::new(tcp::Config::default().nodelay(true))
-        .and_then(move |stream, endpoint: ConnectedPoint| {
-            let prologue = if dials_a_relay(&endpoint, &relay_ids) {
-                RELAY_PROLOGUE.to_vec()
-            } else {
-                group_prologue.clone()
-            };
-            let key = key.clone();
-            async move { secure_and_multiplex(stream, endpoint, &key, prologue).await }
-        })
-        .boxed()
+    let tcp = tcp::tokio::Transport::new(tcp::Config::default().nodelay(true));
+    let upgrade = move |stream, endpoint: ConnectedPoint| {
+        let prologue = if dials_a_relay(&endpoint, &relay_ids) {
+            RELAY_PROLOGUE.to_vec()
+        } else {
+            group_prologue.clone()
+        };
+        let key = key.clone();
+        async move { secure_and_multiplex(stream, endpoint, &key, prologue).await }
+    };
+    // L7-WP10: private-only filters every TCP listen, dial and inbound connection by range.
+    if private_only {
+        crate::private_only::PrivateOnly::new(tcp)
+            .and_then(upgrade)
+            .boxed()
+    } else {
+        tcp.and_then(upgrade).boxed()
+    }
 }
 
 /// Whether this connection is one we dialed to a configured relay (the swarm appends the target's
