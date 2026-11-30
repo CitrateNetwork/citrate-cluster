@@ -356,8 +356,15 @@ fn pba_l6b_038_a_socket_dir_owned_by_another_user_is_refused() {
         "our own private dir is fine"
     );
     let other = if me == 0 { 4242 } else { me + 1 };
-    let err =
-        check_socket_dir_for(&sock, other).expect_err("a dir owned by someone else is refused");
+    // Run as root (a build host), the dir is root's, and a root-owned dir is accepted for any
+    // caller, so give it to another user first; as anyone else, ask as another user.
+    let err = if me == 0 {
+        std::os::unix::fs::chown(&dir, Some(other), None).unwrap();
+        check_socket_dir_for(&sock, me)
+    } else {
+        check_socket_dir_for(&sock, other)
+    }
+    .expect_err("a dir owned by someone else is refused");
     assert!(err.to_string().contains("owned by uid"), "{err}");
     // A bare relative socket name is checked against the current dir (ours in tests), not "".
     assert!(
