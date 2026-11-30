@@ -815,19 +815,8 @@ impl NodeConfig {
                 .map_err(|_| "seed must be 32 bytes".to_string())?,
         );
 
-        // L7-WP10: one or more comma-separated listen addresses.
-        let mut listens = crate::private_only::parse_listen_list(
-            &std::env::var("CITRATE_CLUSTER_LISTEN")
-                .map_err(|_| "CITRATE_CLUSTER_LISTEN is required".to_string())?,
-        )?;
-        let listen = listens.remove(0);
-        let extra_listen = listens;
-        let private_only = crate::private_only::parse_private_only(
-            std::env::var(crate::private_only::PRIVATE_ONLY_ENV)
-                .ok()
-                .as_deref(),
-        )?;
-
+        let listen_env = std::env::var("CITRATE_CLUSTER_LISTEN")
+            .map_err(|_| "CITRATE_CLUSTER_LISTEN is required".to_string())?;
         let pinned_group = match std::env::var("CITRATE_CLUSTER_GROUP") {
             Ok(g) if g.trim().is_empty() => return Err("CITRATE_CLUSTER_GROUP is empty".into()),
             Ok(g) => Some(g),
@@ -855,11 +844,18 @@ impl NodeConfig {
             parse_relay_addrs(&std::env::var("CITRATE_CLUSTER_RELAYS").unwrap_or_default())
                 .map_err(|e| format!("CITRATE_CLUSTER_RELAYS: {e}"))?;
 
-        if private_only {
-            let mut all = vec![listen.clone()];
-            all.extend(extra_listen.iter().cloned());
-            crate::private_only::check_private_only(&all, &bootstrap, &relays)?;
-        }
+        // L7-WP10: the listen list and private-only mode. Only the flag turns private-only on; the
+        // listen addresses never imply it.
+        let (mut listens, private_only) = crate::private_only::link_settings(
+            &listen_env,
+            std::env::var(crate::private_only::PRIVATE_ONLY_ENV)
+                .ok()
+                .as_deref(),
+            &bootstrap,
+            &relays,
+        )?;
+        let listen = listens.remove(0);
+        let extra_listen = listens;
 
         let pq_inner = crate::pq_inner::PqInnerMode::parse(
             std::env::var(crate::pq_inner::PQ_INNER_ENV).ok().as_deref(),
