@@ -40,6 +40,11 @@ pub trait MeshTransport: ClusterTransport {
     fn link(&self, _addr: &str) -> Option<&'static str> {
         None
     }
+    /// L9-WP16: whether a connected peer's link runs the PQ inner layer, `"hybrid"` or
+    /// `"classical"`. `None` when the transport does not know.
+    fn link_pq(&self, _addr: &str) -> Option<&'static str> {
+        None
+    }
 }
 
 /// The honest answer of a transport with no cross-machine mesh to a seed request.

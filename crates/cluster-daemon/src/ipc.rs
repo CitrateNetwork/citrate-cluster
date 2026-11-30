@@ -85,6 +85,11 @@ pub struct PeerView {
     /// draws a solid or a dashed edge). Absent when offline or unknown (and from an older daemon).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link: Option<String>,
+    /// L9-WP16: whether an online peer's link runs the PQ inner layer (X-Wing inside Noise),
+    /// `"hybrid"` or `"classical"`. Absent when offline or unknown (and from an older daemon). The
+    /// app labels a link post-quantum only when this is `"hybrid"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_pq: Option<String>,
 }
 
 /// One received message (a peer's gossipsub publication).
