@@ -323,3 +323,39 @@ fn a_swarm_listens_on_every_address_of_the_list() {
     }
     assert!(n >= 2, "two listeners (the duplicate is dropped), got {n}");
 }
+
+#[test]
+fn a_private_listen_list_does_not_turn_private_only_on() {
+    // Only CITRATE_CLUSTER_PRIVATE_ONLY turns the mode on; the addresses never imply it.
+    let (listen, on) =
+        link_settings("/ip4/10.0.0.2/tcp/4211,/ip4/100.64.0.9/tcp/4211", None, &[], &[])
+            .expect("settings");
+    assert_eq!(listen.len(), 2);
+    assert!(!on, "private addresses alone leave private-only off");
+    let (_, on) = link_settings("/ip4/10.0.0.2/tcp/4211", Some("0"), &[], &[]).expect("settings");
+    assert!(!on);
+}
+
+#[test]
+fn without_the_flag_nothing_is_filtered() {
+    let (a, _) = peers();
+    let relay = ma(&format!("/ip4/203.0.113.7/tcp/4001/p2p/{a}"));
+    let (listen, on) = link_settings(
+        "/ip4/0.0.0.0/tcp/4211",
+        None,
+        &[ma("/ip4/8.8.8.8/tcp/4211")],
+        &[relay],
+    )
+    .expect("today's operator setups still start");
+    assert_eq!(listen, vec![ma("/ip4/0.0.0.0/tcp/4211")]);
+    assert!(!on);
+}
+
+#[test]
+fn with_the_flag_the_start_up_checks_apply() {
+    let (listen, on) = link_settings("/ip4/10.0.0.2/tcp/4211", Some("1"), &[], &[]).expect("ok");
+    assert!(on);
+    assert_eq!(listen, vec![ma("/ip4/10.0.0.2/tcp/4211")]);
+    assert!(link_settings("/ip4/0.0.0.0/tcp/4211", Some("1"), &[], &[]).is_err());
+    assert!(link_settings("/ip4/10.0.0.2/tcp/4211", Some("maybe"), &[], &[]).is_err());
+}
