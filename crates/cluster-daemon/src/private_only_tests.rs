@@ -327,9 +327,13 @@ fn a_swarm_listens_on_every_address_of_the_list() {
 #[test]
 fn a_private_listen_list_does_not_turn_private_only_on() {
     // Only CITRATE_CLUSTER_PRIVATE_ONLY turns the mode on; the addresses never imply it.
-    let (listen, on) =
-        link_settings("/ip4/10.0.0.2/tcp/4211,/ip4/100.64.0.9/tcp/4211", None, &[], &[])
-            .expect("settings");
+    let (listen, on) = link_settings(
+        "/ip4/10.0.0.2/tcp/4211,/ip4/100.64.0.9/tcp/4211",
+        None,
+        &[],
+        &[],
+    )
+    .expect("settings");
     assert_eq!(listen.len(), 2);
     assert!(!on, "private addresses alone leave private-only off");
     let (_, on) = link_settings("/ip4/10.0.0.2/tcp/4211", Some("0"), &[], &[]).expect("settings");
