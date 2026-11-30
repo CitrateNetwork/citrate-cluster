@@ -208,6 +208,11 @@ pub struct NatStats {
     /// one side's view: the other side's dial may still produce the direct link (the Windows
     /// listener-role case), so the link outcome is [`Libp2pTransport::links`], not this count.
     pub hole_punch_failed: u64,
+    /// L9-WP16 part 2b: members first admitted over a relayed circuit that ran pq-inner, and
+    /// over one that did not, counted at admission (a punched direct connection can replace
+    /// the circuit within milliseconds, so this is the record of what the circuit itself ran).
+    pub relayed_admissions_hybrid: u64,
+    pub relayed_admissions_classical: u64,
 }
 
 /// Errors from constructing / listening the transport. The [`ClusterTransport`] surface itself is
@@ -1658,11 +1663,26 @@ async fn swarm_loop(
                             }
                             refresh_links(&conn_kind, &peer_addr, &shared);
                             if fresh {
-                                let kind = shared
+                                let (kind, hybrid) = shared
                                     .lock()
                                     .ok()
-                                    .and_then(|s| s.links.get(&address).copied())
-                                    .unwrap_or(LinkKind::Direct);
+                                    .map(|s| {
+                                        (
+                                            s.links.get(&address).copied(),
+                                            s.links_pq.get(&address).copied(),
+                                        )
+                                    })
+                                    .unwrap_or((None, None));
+                                let kind = kind.unwrap_or(LinkKind::Direct);
+                                if kind == LinkKind::Relayed {
+                                    if let Ok(mut s) = shared.lock() {
+                                        if hybrid == Some(true) {
+                                            s.nat.relayed_admissions_hybrid += 1;
+                                        } else {
+                                            s.nat.relayed_admissions_classical += 1;
+                                        }
+                                    }
+                                }
                                 eprintln!("cluster-mesh: t={} {address} admitted {}", now_ms(), kind.as_str());
                             }
                         } else {
