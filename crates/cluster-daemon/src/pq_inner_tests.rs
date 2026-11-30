@@ -278,6 +278,8 @@ fn circuit_seed(t: &Libp2pTransport) -> Multiaddr {
 struct Seen {
     connected: bool,
     relayed: bool,
+    /// A sample where the link was relayed AND reported hybrid (the circuit itself ran pq-inner).
+    relayed_hybrid: bool,
     every_sample_hybrid: bool,
     any_sample_classical: bool,
 }
@@ -310,9 +312,10 @@ fn through_relay(
         for (t, peer) in [(&a, &addr_b), (&b, &addr_a)] {
             if t.connected().contains(peer) {
                 seen.connected = true;
-                seen.relayed |= t.link(peer) == Some("relayed");
+                let relayed = t.link(peer) == Some("relayed");
+                seen.relayed |= relayed;
                 match t.link_pq(peer) {
-                    Some("hybrid") => {}
+                    Some("hybrid") => seen.relayed_hybrid |= relayed,
                     Some("classical") => {
                         seen.any_sample_classical = true;
                         seen.every_sample_hybrid = false;
@@ -339,6 +342,11 @@ fn two_current_members_link_hybrid_through_a_relay() {
     );
     assert!(seen.connected, "A and B meshed through the relay: {seen:?}");
     assert!(seen.every_sample_hybrid, "never classical: {seen:?}");
+    // R4 nb1 on #32: prove the circuit itself was hybrid, not only a later direct connection.
+    assert!(
+        seen.relayed_hybrid,
+        "a relayed sample reported hybrid: {seen:?}"
+    );
 }
 
 #[test]

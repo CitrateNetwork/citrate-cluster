@@ -1324,7 +1324,6 @@ fn refresh_links(
         // L9-WP16: hybrid when the peer's connection runs pq-inner (direct or, since part 2b, a
         // circuit through a relay).
         let hybrid = pq_links.is_hybrid(peer);
-        let _ = kind;
         let h = links_pq.entry(address.clone()).or_insert(hybrid);
         *h |= hybrid;
     }
