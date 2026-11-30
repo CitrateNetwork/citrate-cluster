@@ -4,7 +4,6 @@
 use super::*;
 use libp2p::core::transport::{DialOpts as TransportDialOpts, ListenerId, PortUse, TransportError};
 use libp2p::core::Endpoint;
-use libp2p::Transport as _;
 use std::net::IpAddr;
 
 fn ma(s: &str) -> Multiaddr {
@@ -54,7 +53,10 @@ fn private_link_ip_matches_the_pairing_ranges() {
         "::ffff:10.0.0.1",
         "255.255.255.255",
     ] {
-        assert!(!private_link_ip(ip(no)), "{no} is not a private-link address");
+        assert!(
+            !private_link_ip(ip(no)),
+            "{no} is not a private-link address"
+        );
     }
 }
 
@@ -166,7 +168,9 @@ fn private_only_refuses_a_public_or_circuit_bootstrap() {
 #[test]
 fn dial_allowed_needs_a_private_ip_and_no_circuit() {
     let (a, b) = peers();
-    assert!(dial_allowed(&ma(&format!("/ip4/10.0.0.5/tcp/4211/p2p/{a}"))));
+    assert!(dial_allowed(&ma(&format!(
+        "/ip4/10.0.0.5/tcp/4211/p2p/{a}"
+    ))));
     assert!(dial_allowed(&ma("/ip4/100.70.1.2/tcp/4211")));
     assert!(!dial_allowed(&ma("/ip4/8.8.8.8/tcp/4211")));
     assert!(!dial_allowed(&ma("/ip4/127.0.0.1/tcp/4211")));
@@ -203,7 +207,11 @@ fn group_listens_offset_every_address_by_the_same_port() {
         })
     };
     assert_eq!(port(&got[0]), port(&got[1]));
-    assert_eq!(got[1].iter().next(), base[1].iter().next(), "the IP is kept");
+    assert_eq!(
+        got[1].iter().next(),
+        base[1].iter().next(),
+        "the IP is kept"
+    );
 }
 
 fn dial_opts() -> TransportDialOpts {
@@ -271,7 +279,7 @@ fn swarm_cfg(listen: &str) -> crate::libp2p_transport::Libp2pConfig {
 #[test]
 fn a_private_only_swarm_will_not_start_on_an_unspecified_or_relayed_setup() {
     use crate::libp2p_transport::{
-        swarm_runtime, LinkSettings, Libp2pTransport, TransportError as MeshError,
+        swarm_runtime, Libp2pTransport, LinkSettings, TransportError as MeshError,
     };
     let rt = std::sync::Arc::new(swarm_runtime().expect("runtime"));
     let private = LinkSettings {
@@ -293,7 +301,7 @@ fn a_private_only_swarm_will_not_start_on_an_unspecified_or_relayed_setup() {
 
 #[test]
 fn a_swarm_listens_on_every_address_of_the_list() {
-    use crate::libp2p_transport::{swarm_runtime, LinkSettings, Libp2pTransport};
+    use crate::libp2p_transport::{swarm_runtime, Libp2pTransport, LinkSettings};
     let rt = std::sync::Arc::new(swarm_runtime().expect("runtime"));
     let t = Libp2pTransport::new_with_links(
         swarm_cfg("/ip4/127.0.0.1/tcp/0"),
