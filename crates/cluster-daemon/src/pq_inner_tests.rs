@@ -278,8 +278,11 @@ fn circuit_seed(t: &Libp2pTransport) -> Multiaddr {
 struct Seen {
     connected: bool,
     relayed: bool,
-    /// A sample where the link was relayed AND reported hybrid (the circuit itself ran pq-inner).
+    /// A member was admitted over a relayed circuit that ran pq-inner (counted at admission by
+    /// either side, so a punch that replaces the circuit within milliseconds cannot hide it).
     relayed_hybrid: bool,
+    /// A member was admitted over a relayed circuit that did NOT run pq-inner.
+    relayed_classical: bool,
     every_sample_hybrid: bool,
     any_sample_classical: bool,
 }
@@ -315,7 +318,7 @@ fn through_relay(
                 let relayed = t.link(peer) == Some("relayed");
                 seen.relayed |= relayed;
                 match t.link_pq(peer) {
-                    Some("hybrid") => seen.relayed_hybrid |= relayed,
+                    Some("hybrid") => {}
                     Some("classical") => {
                         seen.any_sample_classical = true;
                         seen.every_sample_hybrid = false;
@@ -325,6 +328,11 @@ fn through_relay(
             }
         }
         sleep(Duration::from_millis(20));
+    }
+    for t in [&a, &b] {
+        let n = t.nat_stats();
+        seen.relayed_hybrid |= n.relayed_admissions_hybrid > 0;
+        seen.relayed_classical |= n.relayed_admissions_classical > 0;
     }
     seen
 }
@@ -343,9 +351,11 @@ fn two_current_members_link_hybrid_through_a_relay() {
     assert!(seen.connected, "A and B meshed through the relay: {seen:?}");
     assert!(seen.every_sample_hybrid, "never classical: {seen:?}");
     // R4 nb1 on #32: prove the circuit itself was hybrid, not only a later direct connection.
+    // Read from the admission counters, not from 20 ms samples: on a fast runner the punched
+    // direct connection replaces the circuit within ~14 ms (CI, 2026-11-30), between samples.
     assert!(
-        seen.relayed_hybrid,
-        "a relayed sample reported hybrid: {seen:?}"
+        seen.relayed_hybrid && !seen.relayed_classical,
+        "admitted over a hybrid circuit, never a classical one: {seen:?}"
     );
 }
 
@@ -366,7 +376,7 @@ fn required_refuses_a_relayed_classical_circuit() {
         "required members mesh through a relay: {seen:?}"
     );
     assert!(
-        seen.every_sample_hybrid,
+        seen.every_sample_hybrid && !seen.relayed_classical,
         "a required member was admitted over a classical link: {seen:?}"
     );
 }

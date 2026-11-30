@@ -286,18 +286,33 @@ fn admission_still_decides_a_relayed_connection() {
 #[test]
 fn dcutr_upgrades_a_relayed_link_to_direct_when_a_direct_path_exists() {
     // Loopback has no NAT, so a hole punch has a direct path: this proves the DCUtR wiring
-    // (address candidates from the relay connection on the listen port, the group prologue on the
-    // punched connection, admission and link tracking across both connections). Whether it gets
-    // through a real NAT is the netns spike's question.
+    // (address candidates from the relay connection on the listen port, the group prologue and
+    // the pq-inner layer on the punched connection, admission and link tracking across both
+    // connections). Whether it gets through a real NAT is the netns spike's question.
     //
-    // libp2p makes ONE punch per relayed connection (three simultaneous-open attempts a few ms
-    // apart). On a loaded macOS runner that race is sometimes lost (about 1 run in 14 of the full
-    // suite on the Mac, 2026-11-11), and the pair then correctly stays relayed. So the test gives
-    // the punch up to three fresh pairs; every attempt must still mesh (relayed or direct), and
-    // one must go direct. Re-punching a pair that stayed relayed is a MESH-3 follow-up.
+    // The outcome is read from the LINKS, never from one side's DCUtR counter. On the Windows
+    // runner the side that dials with the listener role loses every attempt at once (Windows
+    // has no TCP simultaneous open with port reuse: the other side's SYN is accepted by the
+    // listen socket first), so libp2p reports "failed" on that side about 15 ms in, while the
+    // other side's dial, accepted by that same listen socket, becomes the direct link for both
+    // 10-15 ms later (CI run 46395442366: 5 of 6 pairs). Before cluster#31 the direct link won
+    // that race; the pq-inner handshake (X-Wing in a debug build) now lands after it, so a
+    // test that stopped waiting at the first "failed" went red on Windows about half the time.
+    //
+    // libp2p makes ONE punch per relayed connection. On a loaded runner that race is sometimes
+    // lost on both sides, and the pair then correctly stays relayed. So the test gives the
+    // punch up to three fresh pairs; every attempt must still mesh (relayed or direct), and
+    // one must go direct, hybrid on both sides. Re-punching a pair that stayed relayed is a
+    // MESH-3 follow-up.
     let _serial = serial();
     const GROUP: &str = "g-relay-dcutr";
+    // After the first punch outcome, how long the other side's connection may still take.
+    const SETTLE: Duration = Duration::from_secs(3);
     let direct = |t: &Libp2pTransport, peer: &str| t.links().get(peer) == Some(&LinkKind::Direct);
+    let outcomes = |a: &Libp2pTransport, b: &Libp2pTransport| {
+        let (na, nb) = (a.nat_stats(), b.nat_stats());
+        na.hole_punch_ok + na.hole_punch_failed + nb.hole_punch_ok + nb.hole_punch_failed
+    };
     for attempt in 0u8..3 {
         let (_r, raddr) = relay(
             0x70,
@@ -316,18 +331,33 @@ fn dcutr_upgrades_a_relayed_link_to_direct_when_a_direct_path_exists() {
             "attempt {attempt}: A and B mesh through the relay"
         );
         let deadline = Instant::now() + Duration::from_secs(10);
+        let mut first_outcome: Option<Instant> = None;
         while Instant::now() < deadline
             && !(direct(&a, &addr_b) && direct(&b, &addr_a))
-            && a.nat_stats().hole_punch_failed + b.nat_stats().hole_punch_failed == 0
+            && first_outcome.is_none_or(|t| t.elapsed() < SETTLE)
         {
+            if first_outcome.is_none() && outcomes(&a, &b) > 0 {
+                first_outcome = Some(Instant::now());
+            }
             sleep(Duration::from_millis(50));
         }
         if direct(&a, &addr_b) && direct(&b, &addr_a) {
-            assert!(a.nat_stats().hole_punch_ok + b.nat_stats().hole_punch_ok >= 1);
+            assert!(outcomes(&a, &b) >= 1, "a punch ran");
             assert_eq!(a.link(&addr_b), Some("direct"));
+            assert_eq!(b.link(&addr_a), Some("direct"));
+            assert_eq!(
+                a.link_pq(&addr_b),
+                Some("hybrid"),
+                "the punched link runs pq-inner"
+            );
+            assert_eq!(
+                b.link_pq(&addr_a),
+                Some("hybrid"),
+                "the punched link runs pq-inner"
+            );
             return;
         }
-        // The punch failed: the pair must still be meshed, over the relay.
+        // The punch failed on both sides: the pair must still be meshed, over the relay.
         assert!(
             a.connected().contains(&addr_b),
             "attempt {attempt}: still meshed after a failed punch"
