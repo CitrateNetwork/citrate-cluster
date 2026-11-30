@@ -1057,20 +1057,21 @@ fn build_swarm(
         context: crate::pq_inner::group_context(group_id),
         links: pq_links,
     };
+    // L9-WP16 part 2b: the relay client is built here (as `SwarmBuilder::with_relay_client` does)
+    // so a circuit to a member runs the same upgrade as a direct connection: Noise with the group
+    // prologue, then the PQ inner layer per the mode, then yamux.
+    let (relay_transport, relay_client) = relay::client::new(keypair.public().to_peer_id());
     let swarm = SwarmBuilder::with_existing_identity(keypair)
         .with_tokio()
         .with_other_transport(|k: &identity::Keypair| {
-            mesh_tcp_transport(k, prologue, relay_ids, private_only, pq)
+            let circuits = circuit_transport(relay_transport, k, circuit_prologue, pq.clone());
+            circuits
+                .or_transport(mesh_tcp_transport(k, prologue, relay_ids, private_only, pq))
+                .map(|either, _| either.into_inner())
+                .boxed()
         })
         .map_err(|e| TransportError::Build(format!("tcp: {e}")))?
-        .with_relay_client(
-            move |k: &identity::Keypair| {
-                noise::Config::new(k).map(|c| c.with_prologue(circuit_prologue.clone()))
-            },
-            yamux::Config::default,
-        )
-        .map_err(|e| TransportError::Build(format!("relay client: {e}")))?
-        .with_behaviour(|key, relay_client| {
+        .with_behaviour(|key| {
             // PBA-L6b-006: never flood-publish. With the default `flood_publish(true)` every peer
             // subscribed to the topic — including one that never ran `identify` and so was never
             // admitted — received every publication. Publications now go to the mesh (plus
@@ -1155,6 +1156,26 @@ fn mesh_tcp_transport(
     } else {
         tcp.and_then(upgrade).boxed()
     }
+}
+
+/// L9-WP16 part 2b: circuits through a relay to a member (dialed or accepted), upgraded exactly
+/// like a direct member connection (multistream-select V1Lazy, Noise with the group prologue, the
+/// PQ inner layer per the mode, yamux).
+fn circuit_transport(
+    relay: relay::client::Transport,
+    key: &identity::Keypair,
+    group_prologue: Vec<u8>,
+    pq: PqSettings,
+) -> Boxed<MeshConn> {
+    let key = key.clone();
+    relay
+        .and_then(move |stream, endpoint: ConnectedPoint| {
+            let key = key.clone();
+            let prologue = group_prologue.clone();
+            let pq = pq.for_connection(false);
+            async move { secure_and_multiplex(stream, endpoint, &key, prologue, pq).await }
+        })
+        .boxed()
 }
 
 /// Whether this connection is one we dialed to a configured relay (the swarm appends the target's
@@ -1280,18 +1301,6 @@ where
     Ok((peer, StreamMuxerBox::new(muxer)))
 }
 
-/// L9-WP16: whether `peer` has a direct connection that runs pq-inner.
-fn has_direct_hybrid(
-    conn_kind: &HashMap<ConnectionId, (PeerId, LinkKind)>,
-    peer: &PeerId,
-    pq: &crate::pq_inner::PqLinks,
-) -> bool {
-    pq.is_hybrid(peer)
-        && conn_kind
-            .values()
-            .any(|(p, k)| p == peer && *k == LinkKind::Direct)
-}
-
 /// V60 S0-NAT-SPIKE: recompute how each admitted address is reached from its live connections.
 fn refresh_links(
     conn_kind: &HashMap<ConnectionId, (PeerId, LinkKind)>,
@@ -1312,8 +1321,9 @@ fn refresh_links(
         if *kind == LinkKind::Direct {
             *e = LinkKind::Direct;
         }
-        // L9-WP16: hybrid when a direct connection to the peer runs pq-inner (circuits do not yet).
-        let hybrid = *kind == LinkKind::Direct && pq_links.is_hybrid(peer);
+        // L9-WP16: hybrid when the peer's connection runs pq-inner (direct or, since part 2b, a
+        // circuit through a relay).
+        let hybrid = pq_links.is_hybrid(peer);
         let h = links_pq.entry(address.clone()).or_insert(hybrid);
         *h |= hybrid;
     }
@@ -1549,12 +1559,6 @@ async fn swarm_loop(
                     // `identify` admits it; the sweep above drops it if it never identifies.
                     SwarmEvent::ConnectionEstablished { peer_id, connection_id, endpoint, .. } => {
                         let kind = if endpoint.is_relayed() { LinkKind::Relayed } else { LinkKind::Direct };
-                        if pq_required && kind == LinkKind::Relayed && peer_addr.contains_key(&peer_id) {
-                            // L9-WP16: an admitted member is reached directly over pq-inner; a
-                            // classical circuit to it is not used.
-                            let _ = swarm.close_connection(connection_id);
-                            continue;
-                        }
                         conn_kind.insert(connection_id, (peer_id, kind));
                         if !peer_addr.contains_key(&peer_id) {
                             gate_peer(&mut swarm, &peer_id);
@@ -1635,26 +1639,15 @@ async fn swarm_loop(
                             });
                         if resolved.is_some()
                             && pq_required
-                            && !has_direct_hybrid(&conn_kind, &peer_id, &pq_links)
+                            && !pq_links.is_hybrid(&peer_id)
                         {
-                            // L9-WP16: `required`: a member reached only over a relayed circuit
-                            // (Noise only) stays gated, no gossip either way, until a direct
-                            // pq-inner connection (DCUtR or a dial) identifies it.
+                            // L9-WP16: `required`: a member whose connection did not run pq-inner
+                            // stays gated, no gossip either way. (Every connection of a required
+                            // node negotiates pq-inner or fails, so this is a backstop.)
                             gate_peer(&mut swarm, &peer_id);
                             continue;
                         }
                         if let Some(address) = resolved {
-                            if pq_required {
-                                let relayed: Vec<ConnectionId> = conn_kind
-                                    .iter()
-                                    .filter(|(_, (p, k))| *p == peer_id && *k == LinkKind::Relayed)
-                                    .map(|(c, _)| *c)
-                                    .collect();
-                                for c in relayed {
-                                    conn_kind.remove(&c);
-                                    let _ = swarm.close_connection(c);
-                                }
-                            }
                             let fresh = !peer_addr.contains_key(&peer_id);
                             peer_addr.insert(peer_id, address.clone());
                             ungate_peer(&mut swarm, &peer_id);
