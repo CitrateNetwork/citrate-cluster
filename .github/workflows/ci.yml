@@ -71,14 +71,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      # RUSTSEC-2026-0620 (curve25519-dalek 4.1.3, lockfile only: snow 0.10's default resolver,
-      # which libp2p-noise 0.47 enables for wasm32 only). The guard fails on a 5.0.x row, an
-      # unpinned or nightly toolchain, a build setting that compiles the AVX-512 backend, a
-      # stale row, or after EXPIRES 2027-02-28. Tracking: #23.
-      - name: RUSTSEC-2026-0620 guard (build files)
+      # RUSTSEC-2026-0620 (curve25519-dalek < 5.1.0): no longer ignored. snow 0.10.2 removed the
+      # 4.1.3 row, so the guard now fails on any curve25519-dalek row below 5.1.0. Tracking: #23.
+      - name: RUSTSEC-2026-0620 guard (no curve25519-dalek below 5.1.0)
         run: |
           python3 -W error scripts/check-dalek-avx512.py --self-test
-          python3 -W error scripts/check-dalek-avx512.py
+          python3 -W error scripts/check-dalek-avx512.py --no-vulnerable
       # RUSTSEC-2026-0387 (crypto-bigint 0.5.5 via k256 0.13; see .cargo/audit.toml). citrate-core owns
       # the check (consumed, not copied; as in citrate-homestead): it fails on a crypto-bigint
       # < 0.7.6 user other than elliptic-curve 0.13, a stale ignore, or after 2027-01-31.
@@ -99,43 +97,14 @@ jobs:
       - name: cargo audit (accepted = .cargo/audit.toml)
         run: cargo audit
 
-  # RUSTSEC-2026-0620 second layer. With libp2p 0.57 the 4.1.3 row is in no x86_64 build graph
-  # (only snow's wasm32 resolver uses it), and cargo cannot build a package its x86_64 graph does
-  # not activate, so the probe cannot build it. This job proves that absence on every x86_64
-  # target this repo builds, with a wasm32 control that must still see the row (so an empty
-  # answer means absent, not blind). If 4.1.3 ever enters an x86_64 graph, the job runs the
-  # probe, which builds it and fails if its rlib holds IFMA code. The local replay skips this
-  # job off Linux (LOCAL_CI_PLATFORMS).
+  # RUSTSEC-2026-0620 second layer (job name kept for existing references): the lock must have no
+  # curve25519-dalek row below 5.1.0, so there is no 4.x build graph left to probe.
   dalek-0620-probe:
     name: RUSTSEC-2026-0620 probe (build graph, built rlib)
     runs-on: ubuntu-latest
-    env:
-      LOCAL_CI_PLATFORMS: linux
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      # The same Rust 1.96.0 as the rust job (see the note there).
-      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
-        with:
-          toolchain: "1.96.0"
-      - name: probe
-        shell: bash
+      - name: reject a curve25519-dalek row below 5.1.0
         run: |
-          set -euo pipefail
-          graph() { cargo tree --locked -i curve25519-dalek@4.1.3 -e normal,build --all-features --target "$1" 2>&1; }
-          graph wasm32-unknown-unknown | grep -q '^curve25519-dalek v4\.1\.3' \
-            || { echo "control failed: the wasm32 graph does not show curve25519-dalek 4.1.3 (blind)"; exit 1; }
-          present=0
-          for t in x86_64-unknown-linux-gnu x86_64-pc-windows-msvc x86_64-apple-darwin; do
-            out=$(graph "$t")
-            if grep -q '^curve25519-dalek v4' <<<"$out"; then
-              echo "curve25519-dalek 4.1.3 is in the $t build graph"; present=1
-            elif grep -q 'nothing to print' <<<"$out"; then
-              echo "curve25519-dalek 4.1.3 is not in the $t build graph"
-            else
-              echo "cannot read the $t build graph:"; echo "$out"; exit 1
-            fi
-          done
-          if [ "$present" = 1 ]; then
-            python3 scripts/probe-dalek-backend.py --self-test
-            python3 scripts/probe-dalek-backend.py
-          fi
+          python3 -W error scripts/check-dalek-avx512.py --self-test
+          python3 -W error scripts/check-dalek-avx512.py --no-vulnerable
