@@ -71,12 +71,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      # RUSTSEC-2026-0620 (curve25519-dalek < 5.1.0): no longer ignored. snow 0.10.2 removed the
-      # 4.1.3 row, so the guard now fails on any curve25519-dalek row below 5.1.0. Tracking: #23.
+      # RUSTSEC-2026-0620 (curve25519-dalek < 5.1.0): not ignored. snow 0.10.2 removed the 4.1.3
+      # row; the guard fails on any curve25519-dalek row below 5.1.0. Tracking: #23.
       - name: RUSTSEC-2026-0620 guard (no curve25519-dalek below 5.1.0)
         run: |
           python3 -W error scripts/check-dalek-avx512.py --self-test
-          python3 -W error scripts/check-dalek-avx512.py --no-vulnerable
+          python3 -W error scripts/check-dalek-avx512.py
       # RUSTSEC-2026-0387 (crypto-bigint 0.5.5 via k256 0.13; see .cargo/audit.toml). citrate-core owns
       # the check (consumed, not copied; as in citrate-homestead): it fails on a crypto-bigint
       # < 0.7.6 user other than elliptic-curve 0.13, a stale ignore, or after 2027-01-31.
@@ -96,15 +96,3 @@ jobs:
           tool: cargo-audit
       - name: cargo audit (accepted = .cargo/audit.toml)
         run: cargo audit
-
-  # RUSTSEC-2026-0620 second layer (job name kept for existing references): the lock must have no
-  # curve25519-dalek row below 5.1.0, so there is no 4.x build graph left to probe.
-  dalek-0620-probe:
-    name: RUSTSEC-2026-0620 probe (build graph, built rlib)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: reject a curve25519-dalek row below 5.1.0
-        run: |
-          python3 -W error scripts/check-dalek-avx512.py --self-test
-          python3 -W error scripts/check-dalek-avx512.py --no-vulnerable
