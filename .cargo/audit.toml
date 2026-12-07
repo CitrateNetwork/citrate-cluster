@@ -21,6 +21,6 @@ ignore = [
     "RUSTSEC-2026-0387",
     # RUSTSEC-2026-0620 (curve25519-dalek < 5.1.0) is no longer ignored: snow 0.10.2 moved its
     # default resolver to curve25519-dalek 5.1.0, so Cargo.lock has no 4.x row. The audit job
-    # runs scripts/check-dalek-avx512.py --no-vulnerable, which fails if a row below 5.1.0
+    # runs scripts/check-dalek-avx512.py, which fails if a row below 5.1.0
     # returns. (Was a dated acceptance added 2026-11-29, tracked as #23.)
 ]
